@@ -1,0 +1,560 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { CUSTOMERS, GESTURE, HAIR, PHYSICS, SCISSOR, SCORING } from '../src/config.js';
+import { STATE, StateMachine } from '../src/stateMachine.js';
+import { GesturePlayer, buildGestureSequence } from '../src/systems/Gesture.js';
+import {
+  bezierAt, bladeRange, createStrands, cutStrand, deCasteljauLeft, findArcT, isCut, leftmostX, makeStrand, pointAtY, restoreStrand,
+  strandPolyline, tipY,
+} from '../src/systems/HairLogic.js';
+import {
+  ADVANCE, createScissorState, isPassComplete, pressScissor, queueAdvance, releaseScissor, stepFinish, stepScissor,
+} from '../src/systems/Physics.js';
+import { SoundFX } from '../src/systems/SoundFX.js';
+import { lengthDeviation, scoreHaircut, starsFor } from '../src/systems/Scoring.js';
+
+const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) <= eps, `${a} !≈ ${b} (±${eps})`);
+
+function seeded(seed = 1) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const cutAll = (strands, y) => strands.forEach((s) => cutStrand(s, 0, 600, y));
+const idle = { thrust: false, mode: ADVANCE.AUTO };
+
+// ── 物理 ──────────────────────────────────────────────────
+test('物理：单步与 v7 积分顺序逐项一致', () => {
+  const sc = createScissorState();
+  const dt = 1 / 60;
+  stepScissor(sc, { ...idle, thrust: true }, dt);
+  const vy = (1100 * dt - 2400 * dt) * Math.exp(-2 * dt);
+  near(sc.vy, vy);
+  near(sc.y, 230 + vy * dt);
+  near(sc.x, 560 - 75 * dt);
+});
+
+test('物理：dt 上限 50ms', () => {
+  const a = createScissorState(), b = createScissorState();
+  stepScissor(a, idle, 3);
+  stepScissor(b, idle, 0.05);
+  assert.deepEqual(a, b);
+});
+
+test('物理：30/60/144fps 下落基本一致', () => {
+  const fall = (fps) => {
+    const sc = createScissorState();
+    for (let i = 0; i < fps * 0.4; i++) stepScissor(sc, idle, 1 / fps);
+    return sc.y;
+  };
+  near(fall(60), fall(30), 4);
+  near(fall(60), fall(144), 4);
+});
+
+test('物理：撞边界只清同向速度，可立即离开', () => {
+  const floor = { ...createScissorState(), y: 469, vy: 500 };
+  stepScissor(floor, idle, 0.016);
+  assert.equal(floor.y, PHYSICS.maxY);
+  assert.equal(floor.vy, 0);
+  stepScissor(floor, { ...idle, thrust: true }, 0.016);
+  assert.ok(floor.y < PHYSICS.maxY);
+
+  const ceiling = { ...createScissorState(), y: 91, vy: -500 };
+  stepScissor(ceiling, { ...idle, thrust: true }, 0.016);
+  assert.equal(ceiling.y, PHYSICS.minY);
+  assert.equal(ceiling.vy, 0);
+});
+
+test('物理：B 版不剪不动，每剪推进固定距离', () => {
+  const sc = createScissorState();
+  const run = () => { for (let i = 0; i < 60; i++) stepScissor(sc, { thrust: false, mode: ADVANCE.PER_CUT }, 1 / 60); };
+  run();
+  assert.equal(sc.x, PHYSICS.startX);
+  queueAdvance(sc, ADVANCE.PER_CUT);
+  queueAdvance(sc, ADVANCE.PER_CUT);
+  run();
+  near(sc.x, PHYSICS.startX - 2 * PHYSICS.advancePerCut, 1e-6);
+  queueAdvance(sc, ADVANCE.AUTO);
+  assert.equal(sc.pendingAdvance, 0);
+});
+
+// ── 几何与切割 ────────────────────────────────────────────
+test('发丝：58 主 + 8 边缘，21 个采样点，|theta| 降序', () => {
+  const strands = createStrands(seeded());
+  assert.equal(strands.filter((s) => !s.isEdge).length, 58);
+  assert.equal(strands.filter((s) => s.isEdge).length, 8);
+  assert.ok(strands.every((s) => s.samples.length === HAIR.ARC_SAMPLES + 1));
+  for (let i = 1; i < strands.length; i++) {
+    assert.ok(Math.abs(strands[i - 1].theta) >= Math.abs(strands[i].theta));
+  }
+});
+
+test('De Casteljau：左半段与原曲线重合', () => {
+  const { p0, p1, p2, arcEnd } = makeStrand(0.4, { jitter: false });
+  const t = 0.37;
+  const { q0, r0, s } = deCasteljauLeft(p0, p1, p2, arcEnd, t);
+  for (const u of [0, 0.25, 0.5, 0.8, 1]) {
+    const a = bezierAt(p0, q0, r0, s, u), b = bezierAt(p0, p1, p2, arcEnd, u * t);
+    for (const k of ['x', 'y', 'z']) near(a[k], b[k], 1e-9);
+  }
+});
+
+test('直线段切割：缩短 endY，断发首尾正确，原始几何不变', () => {
+  const s = makeStrand(0.2, { jitter: false });
+  const original = structuredClone({ p0: s.p0, arcEnd: s.arcEnd, fullEnd: s.fullEnd });
+  const removed = cutStrand(s, 0, 600, 300);
+  assert.equal(tipY(s), 300);
+  assert.equal(s.cutInArc, false);
+  assert.deepEqual(removed.map((p) => p.y), [300, HAIR.CYBT]);
+  assert.deepEqual({ p0: s.p0, arcEnd: s.arcEnd, fullEnd: s.fullEnd }, original);
+});
+
+test('弧段切割：切点落在刀刃高度，断发从切口连到原发梢', () => {
+  for (const pos of [-0.5, -0.3, 0, 0.15, 0.45]) {
+    const s = makeStrand(pos, { jitter: false });
+    const removed = cutStrand(s, 0, 600, 220);
+    assert.equal(s.cutInArc, true);
+    near(s.cutEnd.y, 220, 1e-3);
+    near(removed[0].y, s.cutEnd.y, 1e-9);
+    assert.equal(removed.at(-1).y, HAIR.CYBT);
+    near(strandPolyline(s, 24).at(-1).y, s.cutEnd.y, 1e-9);
+  }
+});
+
+test('重复切割只能更短；范围外、刀刃低于发梢、高于发根均不命中', () => {
+  const s = makeStrand(0.1, { jitter: false });
+  assert.equal(cutStrand(s, 0, 100, 300), null);
+  assert.equal(cutStrand(s, 0, 600, 400), null);
+  assert.equal(cutStrand(s, 0, 600, 100), null);
+  assert.equal(isCut(s), false);
+  assert.ok(cutStrand(s, 0, 600, 240));
+  assert.equal(cutStrand(s, 0, 600, 300), null);
+  const before = s.cutEnd.y;
+  const second = cutStrand(s, 0, 600, 200);
+  assert.ok(s.cutEnd.y < before);
+  near(second.at(-1).y, before, 1e-9);
+  restoreStrand(s);
+  assert.equal(isCut(s), false);
+  assert.equal(tipY(s), HAIR.CYBT);
+});
+
+test('刀刃区间为刀尖到螺丝', () => {
+  assert.deepEqual(bladeRange({ x: 300, y: 250 }, 110), { x0: 245, x1: 300, y: 250 });
+});
+
+// ── 评分 ──────────────────────────────────────────────────
+test('评分：完美切割 = 100 分 3 星', () => {
+  const strands = createStrands(seeded());
+  cutAll(strands, 285);
+  const r = scoreHaircut({ targetY: 285, guideY: 285, strands });
+  assert.equal(r.total, 100);
+  assert.equal(r.stars, 3);
+  assert.equal(r.cutCount, 58);
+});
+
+test('评分：同样偏差，剪短按 1.5× 惩罚', () => {
+  assert.deepEqual(lengthDeviation(272, 280), { signed: -8, effective: 12 });
+  assert.deepEqual(lengthDeviation(288, 280), { signed: 8, effective: 8 });
+  const run = (y) => {
+    const strands = createStrands(seeded());
+    cutAll(strands, y);
+    return scoreHaircut({ targetY: 290, guideY: 290, strands });
+  };
+  near(run(282).length, Math.exp(-1), 1e-9);
+  near(run(298).length, Math.exp(-((8 / 12) ** 2)), 1e-9);
+});
+
+test('评分：虚线正确但完全不剪 = 0 分', () => {
+  for (const targetY of [240, 310, 332]) {
+    const r = scoreHaircut({ targetY, guideY: targetY, strands: createStrands(seeded()) });
+    assert.equal(r.total, 0);
+    assert.equal(r.stars, 0);
+  }
+});
+
+test('评分：漏剪一半会拉大不平整度', () => {
+  const strands = createStrands(seeded());
+  strands.forEach((s) => cutStrand(s, 300, 600, 290));
+  const r = scoreHaircut({ targetY: 290, guideY: 290, strands });
+  assert.ok(r.unevenness > 40);
+  assert.equal(r.stars, 0);
+});
+
+test('评分：锯齿切口按 GDD 公式扣直线分', () => {
+  const strands = createStrands(seeded());
+  strands.forEach((s, i) => cutStrand(s, 0, 600, i % 2 ? 285 : 295));
+  const r = scoreHaircut({ targetY: 290, guideY: 290, strands });
+  near(r.unevenness, 10, 1e-9);
+  near(r.straight, Math.exp(-1), 1e-9);
+});
+
+test('评分：边缘填充发丝漏剪不影响分数', () => {
+  const strands = createStrands(seeded());
+  cutAll(strands.filter((s) => !s.isEdge), 290);
+  assert.equal(scoreHaircut({ targetY: 290, guideY: 290, strands }).total, 100);
+});
+
+test('评分：记忆偏差与实剪偏差取较差者', () => {
+  const strands = createStrands(seeded());
+  cutAll(strands, 290);
+  const r = scoreHaircut({ targetY: 290, guideY: 302, strands });
+  near(r.memoryDiff, 12);
+  near(r.actualDiff, 0, 1e-9);
+  near(r.length, Math.exp(-((12 / SCORING.lengthTolerance) ** 2)), 1e-9);
+});
+
+test('评分：星级边界', () => {
+  assert.deepEqual([100, 90, 89, 70, 69, 50, 49, 0].map(starsFor), [3, 3, 2, 2, 1, 1, 0, 0]);
+});
+
+// ── 比划与状态机 ──────────────────────────────────────────
+test('比划：序列结构与停留时长符合 GDD', () => {
+  const rng = seeded(7);
+  for (let n = 0; n < 300; n++) {
+    const targetY = 240 + rng() * 70;
+    const steps = buildGestureSequence(targetY, rng);
+    const real = steps.findIndex((s) => s.isReal);
+    assert.equal(steps.filter((s) => s.isReal).length, 1);
+    assert.equal(steps[real].y, targetY);
+    assert.ok(real >= 1 && real <= 2 && steps.length - real - 1 <= 1);
+    for (let i = 1; i < steps.length; i++) {
+      assert.ok(Math.abs(steps[i].y - steps[i - 1].y) >= GESTURE.MIN_SEPARATION - 1e-9, '相邻停留点间距');
+    }
+    for (const s of steps) {
+      const [lo, hi] = s.isReal ? GESTURE.REAL_STOP : GESTURE.FAKE_STOP;
+      assert.ok(s.hold >= lo && s.hold <= hi);
+      assert.ok(s.y >= GESTURE.TARGET_MIN && s.y <= GESTURE.TARGET_MAX);
+      if (!s.isReal) assert.ok(Math.abs(s.y - targetY) >= GESTURE.MIN_SEPARATION - 1e-9);
+    }
+  }
+});
+
+test('比划：播放到结束，仅真目标期间点头', () => {
+  const player = new GesturePlayer(buildGestureSequence(280, seeded(3)), { delay: 0.2 });
+  let time = 0, nod = 0;
+  while (!player.done && time < 20) {
+    player.update(1 / 60);
+    time += 1 / 60;
+    if (player.nodding) {
+      nod += 1 / 60;
+      assert.ok(Math.abs(player.handY - 280) <= GESTURE.NOD_AMPLITUDE + 1e-9);
+    }
+  }
+  assert.ok(player.done && !player.visible);
+  assert.ok(nod >= 0.95 && nod <= 1.55, `点头时长 ${nod}`);
+});
+
+test('顾客：目标区间都在合法范围内', () => {
+  for (const { target: [lo, hi] } of CUSTOMERS) {
+    assert.ok(lo < hi && lo >= GESTURE.TARGET_MIN && hi <= GESTURE.TARGET_MAX);
+  }
+});
+
+test('状态机：输入与更新只到达当前状态', () => {
+  const log = [];
+  const make = (name) => ({
+    enter: () => log.push(`+${name}`), exit: () => log.push(`-${name}`),
+    update: () => log.push(`u${name}`), handleInput: (e) => log.push(`${name}:${e}`),
+  });
+  const m = new StateMachine({ [STATE.GESTURING]: {}, [STATE.SETTING_GUIDE]: make('S'), [STATE.AIMING]: make('A') });
+  m.transitionTo(STATE.GESTURING);
+  m.handleInput('x');
+  m.transitionTo(STATE.SETTING_GUIDE);
+  m.handleInput('x');
+  m.transitionTo(STATE.AIMING);
+  m.update(0.1);
+  assert.deepEqual(log, ['+S', 'S:x', '-S', '+A', 'uA']);
+  assert.throws(() => m.transitionTo('NOPE'));
+});
+
+test('比划：随机数卡死在同一点时兜底仍保证间距', () => {
+  for (const v of [0, 0.5, 0.999]) {
+    for (const targetY of [240, 275, 310]) {
+      const steps = buildGestureSequence(targetY, () => v);
+      for (let i = 1; i < steps.length; i++) assert.ok(Math.abs(steps[i].y - steps[i - 1].y) >= GESTURE.MIN_SEPARATION);
+    }
+  }
+});
+
+// ── 弧段切割回归（Codex 审查 P0）──────────────────────────
+test('弧段切割：按刀刃高度处的真实交点 X 判定，左右镜像一致', () => {
+  for (const sign of [1, -1]) {
+    // 逻辑坐标以 x = 300 为镜像轴
+    const cut = (x0, x1, y) => {
+      const s = makeStrand(sign * 0.5, { jitter: false });
+      const range = sign > 0 ? [x0, x1] : [600 - x1, 600 - x0];
+      return cutStrand(s, ...range, y);
+    };
+    assert.equal(cut(415, 470, 240), null, '只覆盖 arcEnd.x 不应命中');
+    assert.ok(cut(357, 412, 240), '覆盖真实交点应命中');
+    const probe = pointAtY(makeStrand(0.5, { jitter: false }), 180);
+    assert.ok(probe.x < 375, `y=180 处交点 ${probe.x}`);
+    assert.ok(cut(probe.x - 0.01, probe.x + 0.01, 180), '极窄区间命中');
+    assert.equal(cut(probe.x + 0.01, 470, 180), null);
+    assert.equal(cut(300, probe.x - 0.01, 180), null);
+  }
+});
+
+test('弧段切割：区间端点为闭区间，未命中时状态不变', () => {
+  for (const pos of [-0.5, -0.4, 0.1, 0.25, 0.4, 0.5]) {
+    for (let y = 157; y < 332; y += 1.7) {
+      const at = pointAtY(makeStrand(pos, { jitter: false }), y).x;
+      assert.ok(cutStrand(makeStrand(pos, { jitter: false }), at, at + 55, y), `左端点 pos=${pos} y=${y}`);
+      assert.ok(cutStrand(makeStrand(pos, { jitter: false }), at - 55, at, y), `右端点 pos=${pos} y=${y}`);
+      assert.equal(cutStrand(makeStrand(pos, { jitter: false }), at + 1e-6, at + 55, y), null);
+    }
+  }
+  const x = pointAtY(makeStrand(0.4, { jitter: false }), 230).x;
+  const s = makeStrand(0.4, { jitter: false });
+  const before = structuredClone(s);
+  assert.equal(cutStrand(s, x + 0.001, x + 5, 230), null);
+  assert.deepEqual(s, before);
+});
+
+test('弧段切割：同高 / 略低重剪不命中，发丝绝不变长', () => {
+  for (const pos of [-0.5, -0.3, 0, 0.3, 0.48]) {
+    const s = makeStrand(pos, { jitter: false });
+    assert.ok(cutStrand(s, 0, 600, 240));
+    near(s.cutEnd.y, 240, 1e-3);
+    const tip = tipY(s);
+    for (const y of [240, 240.01, 240.5, 260, 271, 300]) assert.equal(cutStrand(s, 0, 600, y), null, `y=${y}`);
+    assert.equal(tipY(s), tip);
+  }
+});
+
+test('弧段切割：连续剪短时 cutT 严格递减，断段高度严格递增且首尾相接', () => {
+  const rng = seeded(11);
+  for (let n = 0; n < 60; n++) {
+    const s = makeStrand(rng() - 0.5, { rng });
+    let t = Infinity, tip = tipY(s);
+    for (let y = s.arcEnd.y + 5; y > 156; y -= 0.01 + rng() * 6) {
+      const removed = cutStrand(s, 0, 600, y);
+      assert.ok(removed, `更短的一剪不应漏剪：y=${y}`);
+      near(tipY(s), y, 1e-3);
+      assert.ok(tipY(s) < tip);
+      if (s.cutInArc) assert.ok(s.cutT < t);
+      near(removed.at(-1).y, tip, 1e-9);
+      for (let i = 1; i < removed.length; i++) assert.ok(removed[i].y > removed[i - 1].y);
+      if (s.cutInArc) t = s.cutT;
+      tip = tipY(s);
+    }
+  }
+});
+
+test('发根高度不产生零长残段；弧直交界处无重合环', () => {
+  const root = makeStrand(0.2, { jitter: false });
+  for (const y of [HAIR.CY0, HAIR.CY0 - 1, HAIR.CY0 + 1e-9]) assert.equal(cutStrand(root, 0, 600, y), null);
+  assert.equal(isCut(root), false);
+
+  const joint = makeStrand(0.2, { jitter: false });
+  assert.ok(cutStrand(joint, 0, 600, HAIR.CYB));
+  const pts = strandPolyline(joint, 24);
+  assert.equal(pts.length, 24);
+  for (let i = 1; i < pts.length; i++) assert.ok(pts[i].y > pts[i - 1].y);
+  const removed = cutStrand(joint, 0, 600, 250);
+  for (let i = 1; i < removed.length; i++) assert.ok(removed[i].y > removed[i - 1].y);
+});
+
+test('findArcT：反解误差远小于 0.001px', () => {
+  const s = makeStrand(0.3, { jitter: false });
+  for (let y = 156; y < 271; y += 3.7) near(bezierAt(s.p0, s.p1, s.p2, s.arcEnd, findArcT(s, y)).y, y, 1e-3);
+});
+
+// ── 评分补充 ──────────────────────────────────────────────
+test('评分：虚线与实剪方向相反时，各自计惩罚再取较差', () => {
+  const run = (guideY, cutY) => {
+    const strands = createStrands(seeded());
+    cutAll(strands, cutY);
+    return scoreHaircut({ targetY: 290, guideY, strands });
+  };
+  const shortCut = run(300, 282);          // 虚线偏长 10，实剪偏短 8 → 12
+  assert.equal(shortCut.lengthSource, 'actual');
+  near(shortCut.length, Math.exp(-1), 1e-9);
+  const longCut = run(284, 298);           // 虚线偏短 6 → 9，实剪偏长 8
+  assert.equal(longCut.lengthSource, 'memory');
+  near(longCut.length, Math.exp(-((9 / 12) ** 2)), 1e-9);
+  assert.ok(longCut.memoryDiff < 0 && longCut.actualDiff > 0);
+});
+
+test('评分：仅剪一根得 0 星', () => {
+  const strands = createStrands(seeded());
+  cutStrand(strands.find((s) => !s.isEdge), 0, 600, 300);
+  const r = scoreHaircut({ targetY: 300, guideY: 300, strands });
+  assert.equal(r.cutCount, 1);
+  assert.equal(r.stars, 0);
+});
+
+test('评分：平均高度正确的斜线仍被直线分惩罚', () => {
+  const run = (slope) => {
+    const strands = createStrands(seeded());
+    strands.forEach((s) => cutStrand(s, 0, 600, 295 + (s.arcEnd.x - 300) * slope));
+    return scoreHaircut({ targetY: 295, guideY: 295, strands });
+  };
+  const slight = run(0.01), steep = run(0.15);
+  near(steep.actualDiff, 0, 0.5);
+  assert.ok(slight.stars === 3 && steep.unevenness > 30 && steep.stars === 0);
+});
+
+// ── 剪刀动作与 B 版收尾 ───────────────────────────────────
+test('剪刀：极短点按也会完全合拢并保持；按住不张开', () => {
+  const sc = createScissorState();
+  const dt = 1 / 120;
+  pressScissor(sc);
+  let closed = 0, reopened = false;
+  for (let i = 0; i < 120; i++) {
+    releaseScissor(sc, false, dt);
+    stepScissor(sc, idle, dt);
+    if (sc.openAmt <= SCISSOR.CLOSED_AMOUNT) closed += dt;
+    reopened ||= sc.open;
+  }
+  assert.ok(closed >= 0.06, `合拢 ${closed}s`);
+  assert.ok(reopened && sc.openAmt > 0.95);
+  pressScissor(sc);
+  for (let i = 0; i < 120; i++) { releaseScissor(sc, true, dt); stepScissor(sc, idle, dt); }
+  assert.equal(sc.open, false);
+});
+
+test('B 版：第 32 剪越过最左发丝即结束，推进未完成前不结束', () => {
+  const exitX = leftmostX(createStrands(seeded()));
+  const sc = createScissorState();
+  let presses = 0;
+  while (!isPassComplete(sc, exitX)) {
+    assert.ok(presses < 40);
+    queueAdvance(sc, ADVANCE.PER_CUT);
+    presses++;
+    assert.equal(isPassComplete(sc, exitX), false);
+    for (let i = 0; i < 12; i++) stepScissor(sc, { thrust: false, mode: ADVANCE.PER_CUT }, 1 / 60);
+  }
+  assert.equal(presses, 32);
+});
+
+test('B 版：快速连按的推进量逐次累积，不丢失', () => {
+  const sc = createScissorState();
+  for (let i = 0; i < 40; i++) queueAdvance(sc, ADVANCE.PER_CUT);
+  for (let i = 0; i < 180; i++) stepScissor(sc, { thrust: false, mode: ADVANCE.PER_CUT }, 1 / 60);
+  near(sc.x, PHYSICS.startX - 480, 1e-6);
+  assert.equal(sc.pendingAdvance, 0);
+});
+
+// ── 音效降级 ──────────────────────────────────────────────
+function fakeAudio({ failAt, closeThrows = false } = {}) {
+  const log = { closed: 0, created: 0 };
+  const param = () => new Proxy({}, { get: () => () => {}, set: () => true });
+  const node = () => ({
+    gain: param(), frequency: param(), Q: param(), connect: (n) => n, start() {}, stop() {},
+  });
+  class Ctx {
+    constructor() { log.created++; if (failAt === 'constructor') throw new Error('no audio'); }
+    state = 'running'; sampleRate = 100; currentTime = 0; destination = {};
+    createGain() { return node(); }
+    createBuffer() { return { getChannelData: () => new Float32Array(100) }; }
+    createBufferSource() { return node(); }
+    createBiquadFilter() { if (failAt === 'graph') throw new Error('graph'); return node(); }
+    createOscillator() { if (failAt === 'play') throw new Error('play'); return node(); }
+    close() { log.closed++; if (closeThrows) throw new Error('close'); return Promise.reject(new Error('close')); }
+  }
+  return { Ctx, log };
+}
+const playAll = (fx) => {
+  fx.unlock(); fx.setLift(true); fx.snip(true); fx.tick(); fx.confirm(); fx.result(0); fx.result(3);
+  fx.setMuted(true); fx.unlock(); fx.setLift(false); fx.dispose();
+};
+
+test('音效：正常环境可播放，不支持或任一环节抛错都降级静音', () => {
+  const ok = fakeAudio();
+  const fx = new SoundFX(ok.Ctx);
+  playAll(fx);
+  assert.equal(fx.failed, false);
+
+  assert.doesNotThrow(() => playAll(new SoundFX(undefined)));
+  for (const failAt of ['constructor', 'graph', 'play']) {
+    for (const closeThrows of [false, true]) {
+      const { Ctx, log } = fakeAudio({ failAt, closeThrows });
+      const broken = new SoundFX(Ctx);
+      assert.doesNotThrow(() => playAll(broken), failAt);
+      assert.equal(broken.failed, true);
+      assert.equal(broken.ctx, null);
+      assert.equal(log.created, 1, '失败后不反复重建');
+      assert.equal(log.closed, failAt === 'constructor' ? 0 : 1, '残余上下文已关闭');
+    }
+  }
+});
+
+// ── 第 2 轮复审回归 ───────────────────────────────────────
+const mainCuts = (strands) => strands.filter((s) => !s.isEdge && isCut(s)).length;
+
+test('弧尾附近的首剪不漏剪：完整发丝与先剪过直线段的发丝', () => {
+  for (const pos of [-0.5, -0.3, 0, 0.2, 0.5]) {
+    for (const gap of [0.002, 0.01, 0.1]) {
+      for (const preCut of [null, 300, HAIR.CYB]) {
+        const s = makeStrand(pos, { jitter: false });
+        if (preCut) assert.ok(cutStrand(s, 0, 600, preCut));
+        const y = s.arcEnd.y - gap;
+        const removed = cutStrand(s, 0, 600, y);
+        assert.ok(removed, `pos=${pos} gap=${gap} preCut=${preCut}`);
+        assert.equal(s.cutInArc, true);
+        near(tipY(s), y, 1e-3);
+        near(removed.at(-1).y, preCut ?? HAIR.CYBT, 1e-9);
+        for (let i = 1; i < removed.length; i++) assert.ok(removed[i].y > removed[i - 1].y);
+        assert.equal(cutStrand(s, 0, 600, y), null, '同高重剪仍不命中');
+      }
+    }
+  }
+  assert.ok(cutStrand(makeStrand(0.5, { jitter: false }), 380, 435, 270.99));
+});
+
+test('弧直交界高度整排剪切：58/58 且满分', () => {
+  for (const y of [270.98, 270.99, 270.999, 271]) {
+    const strands = createStrands(() => 0.5);
+    cutAll(strands, y);
+    assert.equal(mainCuts(strands), 58, `y=${y}`);
+    assert.equal(scoreHaircut({ targetY: y, guideY: y, strands }).total, 100);
+  }
+});
+
+test('带抖动发丝在交界高度附近整排剪切不漏剪', () => {
+  // Codex 复审给出的用例：LCG(1664525, 1013904223) seed = 1
+  let state = 1;
+  const lcg = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+  const strands = createStrands(lcg);
+  cutAll(strands, 271.5160899695568);
+  assert.equal(mainCuts(strands), 58);
+
+  for (let seed = 1; seed <= 20; seed++) {
+    for (const { arcEnd } of createStrands(seeded(seed))) {
+      const row = createStrands(seeded(seed));
+      cutAll(row, arcEnd.y - 0.002);
+      assert.equal(mainCuts(row), 58, `seed=${seed} y=${arcEnd.y - 0.002}`);
+    }
+  }
+});
+
+test('收尾：A / B 版最后一剪都完整合拢并保持后才张开', () => {
+  for (const mode of [ADVANCE.AUTO, ADVANCE.PER_CUT]) {
+    for (const fps of [30, 60, 144]) {
+      const dt = 1 / fps;
+      const sc = createScissorState();
+      const exitX = 184;
+      // 停在差一步结束的位置下最后一剪
+      sc.x = mode === ADVANCE.AUTO ? exitX + 0.1 : exitX + 4;
+      pressScissor(sc);
+      queueAdvance(sc, mode);
+      while (!isPassComplete(sc, exitX)) {
+        releaseScissor(sc, false, dt);
+        stepScissor(sc, { thrust: false, mode }, dt);
+      }
+      let closed = 0;
+      for (let t = 0; t < SCISSOR.FADE_OUT; t += dt) {
+        const wasOpen = sc.open;
+        stepFinish(sc, dt);
+        if (!sc.open && sc.openAmt <= SCISSOR.CLOSED_AMOUNT) closed += dt;
+        if (sc.open && !wasOpen) assert.ok(sc.closedTime >= SCISSOR.CLOSED_HOLD);
+      }
+      assert.ok(closed >= SCISSOR.CLOSED_HOLD - dt - 1e-9, `${mode} ${fps}fps 合拢 ${closed}s`);
+      assert.ok(sc.open && sc.openAmt > 0.9, '淡出结束前重新张开');
+    }
+  }
+});
