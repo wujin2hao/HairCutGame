@@ -556,7 +556,7 @@ GESTURING → SETTING_GUIDE → AIMING → SELFIE → RESULT
 
 ### 10.3 发型诊断模块（`diagnoseHaircut`）
 
-新增纯逻辑模块（如 `src/systems/SocialDiagnosis.js`，无 Three.js / DOM 依赖，便于单测），**不改动 [`src/systems/Scoring.js`](../src/systems/Scoring.js)**。
+新增纯逻辑模块（如 `src/systems/SocialDiagnosis.js`，无 Three.js / DOM 依赖，便于单测），该迭代**不改动 [`src/systems/Scoring.js`](../src/systems/Scoring.js)**（之后的特殊造型见 10.7）。
 
 #### 10.3.1 输入与零背离约定
 - 输入：`{ targetY, strands, score }`（`score` 即 `scoreHaircut()` 的结果，下文记作 `scoreResult`）。
@@ -631,7 +631,44 @@ GESTURING → SETTING_GUIDE → AIMING → SELFIE → RESULT
 
 #### 10.6.5 当前已知限制
 - **跨端兼容未覆盖**：目前仅在桌面 Chrome（DPR 1）完成浏览器冒烟验证；Safari、Firefox、真手机触控、中文输入法组合态及低端机启动预编译耗时均待后续实测。
-- **极窄屏与脚本耗时**：`360×640` 下帖子评论需滚动查看；冒烟脚本现含 8 个场景，全量跑完需约 1~2 分钟，日常开发建议按单场景执行，提交前跑全量与 `smoke:dist`。
+- **极窄屏与脚本耗时**：`360×640` 下帖子评论需滚动查看；冒烟脚本现含 9 个场景，全量跑完需约 1~2 分钟，日常开发建议按单场景执行，提交前跑全量与 `smoke:dist`。
+
+### 10.7 特殊造型识别（`HairStyles.js`）
+
+#### 10.7.1 结构
+- [`src/systems/HairStyles.js`](../src/systems/HairStyles.js) 为纯逻辑模块。`REGISTRY` 是造型注册表，每项为 `{ id, name, evaluate({ xs, ys }) }`；`xs / ys` 是 58 根主发丝从左到右的切口真实位置（`tipX / tipY`）。新增造型时加一项注册，再在 `SocialPost.js` 的 `STYLED` 里按 `id` 和星级补文案即可，评分主链路不用改。缺文案时退回该星级的通用文案，不会抛错；单测会遍历 `REGISTRY` 检查文案。
+- `recognizeStyle(strands)` 返回达到 `STYLES.MIN_TOTAL`（70）的最高分造型 `{ id, name, total, maxTotal, parts }`，没有则为 `null`。发丝缺少 `arcEnd.x` 时同样返回 `null`。
+- `scoreHaircut()` 先按原公式算出 `straightTotal`；造型分更高时 `total` 改取造型分并带上 `style`，否则 `style` 为 `null`。`length / straight / unevenness / memoryDiff` 等原字段始终是齐刘海的测量值。
+- `diagnoseHaircut()` 遇到 `score.style` 直接返回 `{ kind: STYLE_KIND, style: id }`。`STYLE_KIND` 不列入 `KIND`，因为后者只收翻车类型与完美。
+- [`src/systems/Measure.js`](../src/systems/Measure.js) 放诊断与造型共用的 `EPS / atLeast / atMost / median / rangeOf / countReversals`，两边容差和狗啃标准一致，也避免循环依赖。
+
+#### 10.7.2 公主切算法
+1. 相邻两根高度差 ≥ `EDGE_JUMP`（10px）的位置才可能是分界，据此枚举「左 / 中 / 右」三段划分，取得分最高者。
+2. 硬门槛：每侧 ≥ 4 根；中间中位数在 `[230, 305]`；落差（较短一侧的中位数 − 中间中位数）≥ 20px；中间段切口的真实 X 跨度 ≥ `MIN_SPAN`（刀宽 55 + 余量 5 = 60px）；中间段升降反转少于 `DIAGNOSIS.choppyReversals`（2）次，幅度标准同为 `choppyAmplitude`（6px）。
+   高度、落差与 `EDGE_JUMP` 的比较都带 `EPS = 1e-3` 容差，因为弧段切口由二分求得，恰好剪在 230 时会有约 1e-6 的误差。
+3. 六个分项都用高斯衰减后相乘，再乘 88。参数见 `src/config.js` 的 `STYLES.HIME`：
+
+| 分项 | 偏差量 | 不扣分范围 | 容差 |
+|------|--------|-----------|------|
+| 中间平齐 | 中间段 max − min | 2px | 10px |
+| 两侧平齐 | 两侧 max − min 的较大者 | 2px | 16px |
+| 长度对称 | 两侧中位数之差 | 2px | 14px |
+| 宽度对称 | 两侧根数之差 | 1 根 | 12 根 |
+| 宽度比例 | 中间根数占比偏离 50%~75% | 0 | 偏窄 0.3 / 偏宽 0.2 |
+| 阶梯清晰 | 落差不足 32px 的部分 | 0 | 20px |
+
+#### 10.7.3 边界
+- **单剪一刀**：垂落段约 14 根（24%），宽度比例就不够；但在高弧段（`y ≈ 230`）发丝向头顶收拢，一刀可剪到 21 根（36%），只看根数会误判。因此另查真实 X 跨度，一刀永远达不到 60px。
+- **狗啃**：`280 / 286.5` 交替的中段极差只有 6.5px，平齐分扣得不多，须靠反转次数拒绝。
+- **落差**：20px 只是必要条件。其余全满时，20~22px 仍不足 70 分，约 23px 起才认定。
+- **天线**：每侧漏剪 1~3 根达不到 4 根的下限，仍按天线诊断。
+- **宽度按根数计**：在弧段上剪得越短，同样的刀宽会剪到更多根。例如 `y = 240` 时剪 75% 宽实际约占 83% 的根数，得分约 76；`y ≥ 260` 时剪 50%~75% 宽都是满分。能稳定认定的刀宽范围：`y = 280` 约 38%~84%，`y = 260` 约 36%~82%，`y = 250` 约 34%~80%，`y = 240` 约 30%~75%。
+
+#### 10.7.4 界面与测试
+- 徽章 `.badge` 绝对定位在 `.photo` 内，不参与排版；「详细数据」全部用 `textContent` 构建。
+- 单测覆盖理想 / 修短两侧 / 偏窄、单剪、天线、过短过长、落差不足、狗啃、不对称、3★ 不被覆盖，帖子复用 2★ 档，以及高弧段单刀扫描、门槛容差、注册表文案与退化输入。
+- 冒烟场景 `hime` 全程用按键驱动真实剪刀，不改发丝状态，在三种尺寸、减少动态效果与拍照失败时检查徽章、首帧按钮、详细数据和资源基线，并附高弧段单剪一刀的反例（同时断言确实只下了一刀且剪到了头发）。
+- 资源基线要等窄屏取景渲染过之后再记：窄屏会首次露出置物架等部件，几何体计数随之增加，并非泄漏。
 
 ---
 
