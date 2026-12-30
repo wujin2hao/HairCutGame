@@ -100,6 +100,7 @@ button:focus-visible { outline: 3px solid #3f9fe0; outline-offset: 2px; }
 .result dl { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; font-size: 12.5px; text-align: left; padding-top: 8px; }
 .result dd { font-weight: 700; text-align: right; }
 .result dt.used::after { content: '计分'; margin-left: 6px; padding: 0 5px; border-radius: 4px; background: #ffe1a8; font-size: 11px; font-weight: 700; }
+.style-name { padding-top: 8px; font-weight: 700; }
 .rule { margin-top: 8px; font-size: 11.5px; color: #6d6459; text-align: left; }
 .practice { margin-bottom: 8px; padding: 5px 8px; font-size: 13px; font-weight: 700; background: #ffe1a8; border: 2px dashed var(--ink); border-radius: 8px; }
 /* 帖子 */
@@ -107,12 +108,17 @@ button:focus-visible { outline: 3px solid #3f9fe0; outline-offset: 2px; }
 .avatar { width: 28px; height: 28px; border: 2px solid var(--ink); border-radius: 50%; color: #fff; font-size: 13px; font-weight: 700; line-height: 24px; }
 .ago { margin-left: auto; font-size: 12px; color: #6d6459; }
 .post { display: grid; grid-template-columns: 1fr 86px; align-items: center; gap: 10px; }
-.photo { overflow: hidden; aspect-ratio: 1; border: 2px solid var(--ink); border-radius: 10px; }
+.photo { position: relative; overflow: hidden; aspect-ratio: 1; border: 2px solid var(--ink); border-radius: 10px; }
 .photo.missing { display: grid; place-items: center; font-size: 13px; color: #6d6459; background: #eee6da; }
 .photo canvas { display: block; width: 100%; height: 100%; }
 .photo.star3 canvas { filter: saturate(1.15) sepia(.14) brightness(1.05); }
 .photo.star1 canvas { filter: saturate(.7) brightness(.97); }
 .photo.star0 canvas { filter: grayscale(.65) contrast(1.08) brightness(.88); }
+/* 特殊造型徽章：叠在照片下角，不占排版高度 */
+.badge {
+  position: absolute; left: 6px; bottom: 6px; padding: 3px 9px; border: 2px solid var(--ink); border-radius: 99px;
+  background: #ff9fb6; color: var(--ink); font-size: 14px; font-weight: 800; line-height: 1.3; white-space: nowrap; animation: pop .4s .5s backwards cubic-bezier(.3, 1.8, .5, 1);
+}
 .verdict { display: grid; justify-items: center; gap: 4px; }
 .votes { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 12px; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
 .votes small { width: 100%; font-size: 11px; color: #6d6459; }
@@ -169,5 +175,6 @@ button:focus-visible { outline: 3px solid #3f9fe0; outline-offset: 2px; }
   .practice { margin-bottom: 5px; padding: 2px 6px; font-size: 12px; }
   .post { grid-template-columns: 34% 1fr; }
   .score { font-size: 22px; }
+  .badge { left: 3px; bottom: 3px; padding: 1px 6px; border-width: 1.5px; font-size: 11px; }
 }
-@media (prefers-reduced-motion: reduce) { .shell, .actions, .stars .lit { animation: none; } .flash { display: none; } }
+@media (prefers-reduced-motion: reduce) { .shell, .actions, .stars .lit, .badge { animation: none; } .flash { display: none; } }

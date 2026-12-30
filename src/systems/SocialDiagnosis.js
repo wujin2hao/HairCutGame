@@ -2,7 +2,10 @@
 // 索引 0 = 照片画面最左；剪刀自右向左推进，所以右半区是「前半段」、左半区是「后半段」。
 import { DIAGNOSIS } from '../config.js';
 import { tipY } from './HairLogic.js';
+import { EPS, atLeast, atMost, countReversals, median, rangeOf } from './Measure.js';
 import { lengthDeviation, lengthScore, starsFor } from './Scoring.js';
+
+export { countReversals };
 
 export const KIND = Object.freeze({
   PERFECT: 'perfect',
@@ -16,19 +19,11 @@ export const KIND = Object.freeze({
   SO_SO: 'soSo',
 });
 
+/** 特殊造型的诊断类型，具体造型见 primary.style。它不是翻车类型，故不列入 KIND */
+export const STYLE_KIND = 'style';
+
 /** 只有这些诊断有 2★ 的「小瑕疵」口吻，其余一律退回 SO_SO */
 const MILD_KINDS = new Set([KIND.NOT_LISTENED, KIND.SLOPE, KIND.WRONG_LENGTH]);
-
-/** 弧段切口由二分求得，恰好压在阈值上时允许微小误差 */
-const EPS = 1e-3;
-const atLeast = (v, limit) => v >= limit - EPS;
-const atMost = (v, limit) => v <= limit + EPS;
-
-const median = (values) => {
-  const v = [...values].sort((a, b) => a - b), m = v.length >> 1;
-  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
-};
-const rangeOf = (values) => (values.length ? Math.max(...values) - Math.min(...values) : 0);
 
 /** Theil–Sen 斜率：少数漏剪的长须不会把整条线带歪（最小二乘会） */
 function robustSlope(xs, ys) {
@@ -37,21 +32,6 @@ function robustSlope(xs, ys) {
     for (let j = i + 1; j < xs.length; j++) slopes.push((ys[j] - ys[i]) / (xs[j] - xs[i]));
   }
   return median(slopes);
-}
-
-/** 升降反转次数。幅度不足 amplitude 的起伏视为同一平台，不改变方向 */
-export function countReversals(ys, amplitude) {
-  let lo = ys[0], hi = ys[0], dir = 0, count = 0;
-  for (const y of ys) {
-    lo = Math.min(lo, y);
-    hi = Math.max(hi, y);
-    const falling = dir >= 0 && atLeast(hi - y, amplitude), rising = dir <= 0 && atLeast(y - lo, amplitude);
-    if (!falling && !rising) continue;
-    if (dir !== 0) count++;
-    dir = falling ? -1 : 1;
-    lo = hi = y;   // 从新的极值点重新累计
-  }
-  return count;
 }
 
 export function hairFeatures(strands, cfg = DIAGNOSIS) {
@@ -125,6 +105,7 @@ function pickSecondary(f, primary, cfg) {
 
 /** score 为 scoreHaircut() 的结果。返回 { primary, secondary }，不含任何好坏判断 */
 export function diagnoseHaircut({ targetY, strands, score }, cfg = DIAGNOSIS) {
+  if (score.style) return { primary: { kind: STYLE_KIND, style: score.style.id }, secondary: null };
   if (score.stars === 3) return { primary: { kind: KIND.PERFECT }, secondary: null };
   const f = hairFeatures(strands, cfg);
   const primary = pickPrimary(f, { targetY, score }, cfg);

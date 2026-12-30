@@ -90,6 +90,32 @@ function saveShopName(name) {
 
 const signed = (v) => `${Math.abs(v).toFixed(1)} px ${Math.abs(v) < 0.05 ? '' : v < 0 ? '偏短' : '偏长'}`;
 
+const percent = (v) => `${(v * 100).toFixed(0)}%`;
+
+/** 「详细数据」的内容。特殊造型先列造型分项，再附齐刘海的测量值作参考 */
+function numbersOf(r) {
+  const element = (tag, text, className = '') => Object.assign(document.createElement(tag), { textContent: text, className });
+  const { style } = r;
+  const used = (source) => (!style && r.lengthSource === source ? 'used' : '');
+  const rows = [
+    ...(style ? [...style.parts.map(({ label, value }) => [label, percent(value)]), ['齐刘海参考分', `${r.straightTotal} 分`]] : []),
+    ['记忆虚线偏差', signed(r.memoryDiff), used('memory')],
+    ['实剪均值偏差', signed(r.actualDiff), used('actual')],
+    ['不平整度', `${r.unevenness.toFixed(1)} px`],
+    ['已剪发丝', `${r.cutCount} / ${r.strandCount}`],
+    ['长度分 × 直线分', `${percent(r.length)} × ${percent(r.straight)}`],
+  ];
+  const list = document.createElement('dl');
+  for (const [label, value, className] of rows) list.append(element('dt', label, className), element('dd', value));
+  return [
+    element('p', `识别造型：${style ? style.name : '齐刘海'}`, 'style-name'),
+    list,
+    element('p', style
+      ? `总分 = ${style.maxTotal} × 各造型分项，再四舍五入（分项显示已取整），与顾客要求的长度无关；其余为齐刘海的测量值，仅供参考`
+      : `长度分按两项偏差中较差的「${r.lengthSource === 'memory' ? '记忆虚线' : '实剪均值'}」计算，偏短按 1.5 倍计`, 'rule'),
+  ];
+}
+
 /** 纯 DOM 层。actions: { confirm, reset, skip, editShop, tilt, mode, debug, mute, retry, next, lift(on, source), snip(on, source) } */
 export class OverlayUI {
   constructor(root, actions) {
@@ -249,16 +275,13 @@ export class OverlayUI {
       return li;
     }));
 
-    const used = (source) => (r.lengthSource === source ? ' class="used"' : '');
-    $('.numbers').innerHTML = `
-      <dl>
-        <dt${used('memory')}>记忆虚线偏差</dt><dd>${signed(r.memoryDiff)}</dd>
-        <dt${used('actual')}>实剪均值偏差</dt><dd>${signed(r.actualDiff)}</dd>
-        <dt>不平整度</dt><dd>${r.unevenness.toFixed(1)} px</dd>
-        <dt>已剪发丝</dt><dd>${r.cutCount} / ${r.strandCount}</dd>
-        <dt>长度分 × 直线分</dt><dd>${(r.length * 100).toFixed(0)}% × ${(r.straight * 100).toFixed(0)}%</dd>
-      </dl>
-      <p class="rule">长度分按两项偏差中较差的「${r.lengthSource === 'memory' ? '记忆虚线' : '实剪均值'}」计算，偏短按 1.5 倍计</p>`;
+    if (r.style) {
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = `✂ ${r.style.name}`;
+      $('.photo').append(badge);
+    }
+    $('.numbers').append(...numbersOf(r));
 
     this.#countUp([
       [$('.like b'), post.likes], [$('.dislike b'), post.dislikes], [$('.views'), post.views], [$('.replies'), post.comments],

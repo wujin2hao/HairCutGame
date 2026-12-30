@@ -76,6 +76,29 @@ export const SCORING = {
   overCutPenalty: 1.5,
 };
 
+/** 特殊造型：只看成品，不看顾客要求。达到 MIN_TOTAL 且高于齐刘海得分才认定 */
+export const STYLES = {
+  MIN_TOTAL: 70,
+  HIME: {
+    MAX_TOTAL: 88,            // 封顶 2★，3★ 留给按要求剪出的齐刘海
+    MIN_SIDE: 4,              // 每侧鬓角最少根数，漏剪 1~3 根的天线不算
+    MIN_SPAN: SCISSOR.LEN / 2 + 5,   // 中间段切口的真实宽度（px）须超过一刀所及
+    MIDDLE_Y: [230, 305],     // 中间刘海的合理高度（眉上 ~ 眼下）
+    MIN_STEP: 20,             // 两侧至少比中间长这么多
+    CLEAR_STEP: 32,           // 达到此落差阶梯分满分
+    STEP_FALLOFF: 20,
+    EDGE_JUMP: 10,            // 相邻两根高度差达到此值才可能是分界
+    JITTER: 2,                // 发丝自带的参差，不扣分
+    MIDDLE_FLAT: 10,
+    SIDE_FLAT: 16,
+    LENGTH_SYMMETRY: 14,
+    WIDTH_SYMMETRY: 12,       // 单位：根
+    IDEAL_WIDTH: [0.5, 0.75], // 中间段占全宽的比例
+    NARROW_FALLOFF: 0.3,      // 单剪一刀约 24%，必然不及格
+    WIDE_FALLOFF: 0.2,
+  },
+};
+
 /** 发型诊断阈值（px 为逻辑坐标）。均为设计初值，待试玩校准 */
 export const DIAGNOSIS = {
   barelyCutRatio: 0.6,    // 剪到的主发丝不超过此比例 = 没剪 / 剪一半

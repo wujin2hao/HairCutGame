@@ -78,6 +78,7 @@ export function createStrands(rng = Math.random) {
 }
 
 export const tipY = (s) => (s.cutInArc ? s.cutEnd.y : s.endY);
+export const tipX = (s) => (s.cutInArc ? s.cutEnd.x : s.arcEnd.x);
 export const isCut = (s) => s.cutInArc || s.endY < s.fullEnd.y;
 
 const EPS_Y = 1e-3;   // 等高重剪视为未命中

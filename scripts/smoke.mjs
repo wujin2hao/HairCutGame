@@ -190,19 +190,19 @@ function helpers(cdp) {
     await h.mouse('mouseReleased', await at(y));
     return h.evaluate(`${G}.guide.y`);
   };
-  /** 页面内按帧派发键盘事件：悬停在虚线高度，贴线时剪切。A 版每推进 20px 剪一次，B 版推进完就剪 */
-  h.autopilot = (offset = 0) => h.evaluate(`(() => {
-    const g = ${G}; let held = false, last = 1e9;
+  /** 页面内按帧派发键盘事件：悬停在虚线高度，贴线时剪切。A 版每推进 20px 剪一次，B 版推进完就剪；给出 waypoints（刀刃右端 x）时只在这些位置下刀 */
+  h.autopilot = (offset = 0, waypoints = null) => h.evaluate(`(() => {
+    const g = ${G}; let held = false, last = 1e9; const stops = ${JSON.stringify(waypoints)};
     window.__cuts = [];
     const key = (type, code) => window.dispatchEvent(new KeyboardEvent(type, { code }));
     const tick = () => {
       if (g.state !== 'AIMING') return;
       const goal = g.playerGuideY + ${offset}, want = g.sc.y + g.sc.vy * 0.05 > goal;
       if (want !== held) { held = want; key(want ? 'keydown' : 'keyup', 'Space'); }
-      const ready = g.options.mode === 'B' ? g.sc.pendingAdvance === 0 : last - g.sc.x > 20;
+      const ready = stops ? g.sc.x <= stops[0] : g.options.mode === 'B' ? g.sc.pendingAdvance === 0 : last - g.sc.x > 20;
       // 掉帧时放宽贴线要求，保证相邻两剪间隔小于刀刃长度
-      const slack = last < 1e9 && last - g.sc.x > 38 ? 3 : 1.5;
-      if (ready && Math.abs(g.sc.y - goal) < slack) { last = g.sc.x; window.__cuts.push({ x: g.sc.x, y: g.sc.y }); key('keydown', 'KeyJ'); key('keyup', 'KeyJ'); }
+      const slack = stops ? (stops[0] - g.sc.x > 6 ? 3 : 1.5) : last < 1e9 && last - g.sc.x > 38 ? 3 : 1.5;
+      if (ready && Math.abs(g.sc.y - goal) < slack) { last = g.sc.x; stops?.shift(); window.__cuts.push({ x: g.sc.x, y: g.sc.y }); key('keydown', 'KeyJ'); key('keyup', 'KeyJ'); }
       requestAnimationFrame(tick);
     };
     tick();
@@ -227,7 +227,27 @@ function helpers(cdp) {
     const missed = main.filter((s) => s.endY === s.fullEnd.y && !s.cutInArc
       && cuts.some((c) => c.y > s.arcEnd.y && s.arcEnd.x >= c.x - 55 && s.arcEnd.x <= c.x)).length;
     const gaps = cuts.slice(1).map((c, i) => cuts[i].x - c.x);
-    return { missed, cuts: cuts.length, maxGap: Math.round(Math.max(...gaps)) };
+    return { missed, cuts: cuts.length, first: cuts.length ? Math.round(cuts[0].x) : null, maxGap: gaps.length ? Math.round(Math.max(...gaps)) : null };
+  })()`);
+  /** 结算按钮逐帧探针：showResult 返回的同一 tick 为第 0 帧，之后逐帧采样到动画结束 */
+  h.probeButtons = () => h.evaluate(`(() => { const { ui } = ${G}, show = ui.showResult.bind(ui);
+    const probe = () => { const stage = document.querySelector('.stage').getBoundingClientRect();
+      return ['retry', 'next'].map((name) => { const b = document.querySelector('.result [data-act=' + name + ']'), r = b.getBoundingClientRect();
+        const inside = r.left >= stage.left && r.right <= stage.right && r.top >= stage.top && r.bottom <= stage.bottom;
+        return { ok: inside && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === b, at: [r.x, r.y, r.width, r.height].map((v) => v.toFixed(1)).join() }; }); };
+    ui.showResult = (...a) => { show(...a); const frames = window.__frames = [probe()]; window.__framesDone = false;
+      const t0 = performance.now(), step = () => { frames.push(probe()); if (performance.now() - t0 < 600) requestAnimationFrame(step); else window.__framesDone = true; }; requestAnimationFrame(step); }; })()`);
+  h.buttonFrames = async () => {
+    await h.until('window.__framesDone === true');
+    const r = await h.evaluate(`(() => { const f = window.__frames; return { n: f.length, ok: f.every((p) => p.every((b) => b.ok)), spots: new Set(f.map((p) => p.map((b) => b.at).join('|'))).size }; })()`);
+    await h.evaluate('window.__framesDone = false');
+    return { n: r.n, ok: r.ok && r.spots === 1 && r.n > 5 };
+  };
+  /** 显存与材质计数 */
+  h.resources = () => h.evaluate(`(() => {
+    const { info } = ${G}.stage.renderer, materials = new Set();
+    ${G}.stage.scene.traverse((o) => { if (o.material) materials.add(o.material); });
+    return { geo: info.memory.geometries, tex: info.memory.textures, prog: info.programs.length, mat: materials.size };
   })()`);
   /** 统计进入 RESULT 的次数 */
   h.countResults = () => h.evaluate(`(() => {
@@ -269,14 +289,14 @@ async function fullFlow({ evaluate, until, shot, resize, key, act, state, dragTo
   })()`);
   check(multi, '拖线时忽略第二根手指');
   await act('confirm');
+  await autopilot();   // 剪刀确认后就开始推进，须立即接管；等镜头回正再接管会在卡顿时错过最右侧发丝
   await until(`${G}.stage.tilt === 0`);
   check(await evaluate(`!${G}.options.tilted`), '进入切割自动切回正面视角');
-  await autopilot();
   await until(`${G}.sc.x < 330`);
   await shot('4-cutting');
   const good = await finish();
   const cover = await coverage();
-  check(cover.missed === 0, `下刀区间内无漏剪（${cover.cuts} 剪，最大间隔 ${cover.maxGap}px）`);
+  check(cover.cuts > 0 && cover.missed === 0, `下刀区间内无漏剪（${cover.cuts} 剪，首剪 x=${cover.first}，最大间隔 ${cover.maxGap}px）`);
   // 星级映射由 rules 场景精确验证；这里允许掉帧造成的少量起伏
   check(good.stars >= 2 && good.cutCount === 58 && !good.practice, `贴线剪完：${good.total} 分 / ${good.stars} 星 / ${good.cutCount} 根，计正式成绩`);
   check(await evaluate(`[...${G}.hair.edgeNeighbors].every((pair) => { const [e, n] = pair.map((s) => (s.cutInArc ? s.cutEnd.y : s.endY)); return e <= n + 0.01; })`), '真实剪完一局，边缘发丝无长须');
@@ -302,7 +322,7 @@ async function fullFlow({ evaluate, until, shot, resize, key, act, state, dragTo
 }
 
 /** 重试 / 调试 / 输入来源 / 各档星级 / 显存 */
-async function rulesFlow({ evaluate, until, shot, key, act, state, dragTo, autopilot, finish }, check) {
+async function rulesFlow({ evaluate, until, shot, key, act, state, dragTo, autopilot, finish, resources }, check) {
   await until(`!!${G}`);
   const target = await evaluate(`${G}.targetY`);
   await key('KeyK', 'k');
@@ -376,11 +396,6 @@ async function rulesFlow({ evaluate, until, shot, key, act, state, dragTo, autop
   }
 
   // 显存：所有部件都渲染过之后，反复整排剪断（奇数轮在半空中重置）
-  const resources = () => evaluate(`(() => {
-    const { info } = ${G}.stage.renderer, materials = new Set();
-    ${G}.stage.scene.traverse((o) => { if (o.material) materials.add(o.material); });
-    return { geo: info.memory.geometries, tex: info.memory.textures, prog: info.programs.length, mat: materials.size };
-  })()`);
   const settled = `${G}.hair.fallingPieces.length === 0`;
   await until(settled);
   await sleep(100);
@@ -610,24 +625,15 @@ async function flashFlow({ cdp, evaluate, until, shot, resize, state, pose }, ch
 }
 
 /** 结算首帧点击、闪光自然推进与收束、减少动态效果下的预览还原 */
-async function motionFlow({ cdp, evaluate, until, shot, resize, key, act, state, pose }, check) {
+async function motionFlow({ cdp, evaluate, until, shot, resize, key, act, state, pose, probeButtons, buttonFrames }, check) {
   await until("!!document.querySelector('.tuner-toggle')");
-  // showResult 返回的同一 tick 为第 0 帧，之后逐帧采样到动画结束
-  await evaluate(`(() => { const { ui } = ${G}, show = ui.showResult.bind(ui);
-    const probe = () => { const stage = document.querySelector('.stage').getBoundingClientRect();
-      return ['retry', 'next'].map((name) => { const b = document.querySelector('.result [data-act=' + name + ']'), r = b.getBoundingClientRect();
-        const inside = r.left >= stage.left && r.right <= stage.right && r.top >= stage.top && r.bottom <= stage.bottom;
-        return { ok: inside && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === b, at: [r.x, r.y, r.width, r.height].map((v) => v.toFixed(1)).join() }; }); };
-    ui.showResult = (...a) => { show(...a); const frames = window.__frames = [probe()]; window.__framesDone = false;
-      const t0 = performance.now(), step = () => { frames.push(probe()); if (performance.now() - t0 < 600) requestAnimationFrame(step); else window.__framesDone = true; }; requestAnimationFrame(step); }; })()`);
+  await probeButtons();
   for (const [w, h] of [[420, 820], [360, 640], [1200, 860]]) {
     await resize(w, h);
     await pose('285');
-    await until('window.__framesDone === true');
-    const r = await evaluate(`(() => { const f = window.__frames; return { n: f.length, ok: f.every((p) => p.every((b) => b.ok)), spots: new Set(f.map((p) => p.map((b) => b.at).join('|'))).size }; })()`);
-    check(r.ok && r.spots === 1 && r.n > 5, `${w}×${h}：弹入全程 ${r.n} 帧，两个按钮都在舞台内、可命中且不移动`);
+    const r = await buttonFrames();
+    check(r.ok, `${w}×${h}：弹入全程 ${r.n} 帧，两个按钮都在舞台内、可命中且不移动`);
     await shot(`m-result-${w}x${h}`);
-    await evaluate('window.__framesDone = false');
   }
 
   // 闪光自然推进
@@ -696,6 +702,73 @@ async function motionFlow({ cdp, evaluate, until, shot, resize, key, act, state,
   await until(`${G}.stage.orbitTarget === 1 && ${G}.selfieRig.shiftTarget === 0`, 1500);
   check(true, '自拍中途切换动态效果偏好，姿态随之更新');
   await state('RESULT');
+}
+
+/** 公主切：全程真实按键剪出（只剪中间，两侧留长），不改发丝状态。三种尺寸 + 减少动态效果 + 拍照失败 + 高弧段单剪反例 */
+async function himeFlow({ cdp, evaluate, until, shot, resize, act, state, dragTo, autopilot, finish, probeButtons, buttonFrames, resources }, check) {
+  await until(`!!${G}`);
+  await probeButtons();
+  const MIDDLE = [368, 340, 312, 287];   // 刀刃宽 55，覆盖 x ≈ 232~368，两侧各留约 12 根
+  let baseline = null;
+  const rounds = [
+    { w: 1200, h: 860, formal: true }, { w: 420, h: 820 }, { w: 360, h: 640 }, { w: 360, h: 640, reduced: true },
+    { w: 420, h: 820, broken: true }, { w: 1200, h: 860, single: true },
+  ];
+  for (const { w, h, formal, reduced, broken, single } of rounds) {
+    const tag = `${w}×${h}${reduced ? ' 减少动态效果' : broken ? ' 拍照失败' : ''}`;
+    await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: reduced ? 'reduce' : 'no-preference' }] });
+    await resize(w, h);
+    if (formal) {
+      await state('SETTING_GUIDE');
+      await dragTo(285);
+      await act('confirm');
+    } else {
+      await act('retry');
+      await act('skip');   // 虚线停在默认高度 260，下刀在弧段
+    }
+    if (broken) await evaluate(`(() => { const { stage } = ${G}, warn = console.warn; console.warn = () => {};
+      stage.captureSelfie = () => { throw new Error('模拟失败'); }; window.__mend = () => { delete stage.captureSelfie; console.warn = warn; }; })()`);
+    await autopilot(single ? -25 : 0, single ? [327] : MIDDLE);   // 单剪放在 y ≈ 235：弧段越高，一刀剪到的根数越多
+    const r = await finish();
+    if (broken) await evaluate('window.__mend()');
+    const frames = await buttonFrames();
+    check(frames.ok, `${tag}：首帧起 ${frames.n} 帧，按钮都在舞台内、可命中且不移动`);
+    if (single) {
+      const cuts = await evaluate('window.__cuts');
+      check(cuts.length === 1 && r.cutCount > 0 && !r.style && r.total < 70 && await evaluate(`!document.querySelector('.badge') && document.querySelector('.numbers').firstChild.textContent === '识别造型：齐刘海'`),
+        `高弧段居中只剪一刀不算公主切（${cuts.length} 刀，y=${cuts[0]?.y.toFixed(1)}，${r.cutCount} 根，${r.total} 分），无徽章`);
+      break;
+    }
+    check(r.style?.id === 'hime' && r.stars === 2 && r.total >= 80 && r.total <= 88 && r.total === r.style.total && r.diagnosis.primary.kind === 'style' && r.practice === !formal,
+      `${tag}：真实下刀剪出公主切 ${r.total} 分 / ${r.stars} 星 / ${r.cutCount} 根，齐刘海参考 ${r.straightTotal} 分`);
+    check(await evaluate(`document.querySelector('.photo').classList.contains('missing')`) === !!broken, broken ? '拍照失败：显示占位文字，徽章照常出现' : `${tag}：照片正常`);
+    if (reduced) check(await evaluate(`getComputedStyle(document.querySelector('.badge')).animationName`) === 'none', '减少动态效果：徽章不弹跳');
+    await sleep(1200);
+    const ui = await evaluate(`(() => { const $ = (s) => document.querySelector('.result ' + s), badge = $('.badge'), post = $('.post');
+      const b = badge.getBoundingClientRect(), p = $('.photo').getBoundingClientRect(), s = $('.screen').getBoundingClientRect(), tall = post.offsetHeight;
+      const hit = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) === badge;
+      badge.hidden = true; const same = post.offsetHeight === tall; badge.hidden = false;
+      return { text: badge.textContent, hit, same, inside: b.left >= p.left && b.right <= p.right && b.bottom <= Math.min(p.bottom, s.bottom) && b.top >= p.top,
+        top: (b.top - p.top) / p.height, width: b.width / p.width,
+        likes: $('.like b').textContent, dislikes: $('.dislike b').textContent, overflow: document.documentElement.scrollWidth > innerWidth }; })()`);
+    const count = (t) => Number(t.replace(/,/g, ''));
+    check(ui.text === '✂ 公主切' && ui.hit && ui.inside && ui.same && !ui.overflow, `${tag}：徽章在照片内可见，不增加排版高度（从照片 ${(ui.top * 100).toFixed(0)}% 处起，宽 ${(ui.width * 100).toFixed(0)}%）`);
+    await sleep(1100);   // 上面切换 hidden 会重播徽章动画，等它播完再截图
+    check(count(ui.likes) > count(ui.dislikes), `${tag}：赞 ${ui.likes} > 踩 ${ui.dislikes}`);
+    const name = `hime-${w}x${h}${reduced ? '-reduced' : broken ? '-missing' : ''}`;
+    await shot(name);
+    const text = await evaluate(`(() => { const d = document.querySelector('.result details'); d.open = true; d.scrollIntoView({ block: 'start' });
+      const n = d.querySelector('.numbers'); return { first: n.firstChild.textContent, all: n.textContent, used: n.querySelectorAll('.used').length }; })()`);
+    check(text.first === '识别造型：公主切' && ['中间平齐', '两侧平齐', '长度对称', '宽度对称', '宽度比例', '阶梯清晰', '齐刘海参考分'].every((t) => text.all.includes(t)) && !text.used,
+      `${tag}：详细数据列出造型与分项`);
+    await shot(`${name}-details`);
+    await until(`${G}.selfiePoseAtRest && ${G}.hair.fallingPieces.length === 0`);
+    if (!baseline) { await resize(420, 820); await sleep(900); }   // 窄屏取景会首次露出置物架等部件，全部渲染过才算基线
+    await sleep(100);
+    const now = JSON.stringify(await resources());
+    baseline ??= now;
+    check(now === baseline, `${tag}：资源保持基线 ${now}`);
+  }
 }
 
 /** 开发期机位面板：默认关闭、定格、滑块生效、快捷键屏蔽、重播、复制、存档与恢复默认 */
@@ -897,7 +970,7 @@ const server = dist
   : await (await createServer({ server: { port: 0, host: '127.0.0.1', hmr: false }, logLevel: 'error' })).listen();
 const url = `http://127.0.0.1:${server.httpServer.address().port}/`;
 const only = process.argv.slice(2).filter((a) => !a.startsWith('--'));
-const all = dist ? { dist: distFlow } : { rules: rulesFlow, full: fullFlow, modeB: modeBFlow, selfie: selfieFlow, selfieEdge: selfieEdgeFlow, tuner: tunerFlow, flash: flashFlow, motion: motionFlow };
+const all = dist ? { dist: distFlow } : { rules: rulesFlow, full: fullFlow, modeB: modeBFlow, selfie: selfieFlow, selfieEdge: selfieEdgeFlow, tuner: tunerFlow, flash: flashFlow, motion: motionFlow, hime: himeFlow };
 const unknown = only.filter((name) => !all[name]);
 if (unknown.length) throw new Error(`未知场景：${unknown.join('、')}`);
 const scenarios = Object.fromEntries(Object.entries(all).filter(([name]) => !only.length || only.includes(name)));

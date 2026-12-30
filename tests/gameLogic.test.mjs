@@ -11,8 +11,9 @@ import {
   ADVANCE, createScissorState, isPassComplete, pressScissor, queueAdvance, releaseScissor, stepFinish, stepScissor,
 } from '../src/systems/Physics.js';
 import { SoundFX } from '../src/systems/SoundFX.js';
-import { KIND, countReversals, diagnoseHaircut } from '../src/systems/SocialDiagnosis.js';
-import { audienceFor, buildPost, normalizeShopName } from '../src/systems/SocialPost.js';
+import { REGISTRY, recognizeStyle } from '../src/systems/HairStyles.js';
+import { KIND, STYLE_KIND, countReversals, diagnoseHaircut } from '../src/systems/SocialDiagnosis.js';
+import { STYLED, audienceFor, buildPost, normalizeShopName } from '../src/systems/SocialPost.js';
 import { lengthDeviation, scoreHaircut, starsFor } from '../src/systems/Scoring.js';
 
 const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) <= eps, `${a} !≈ ${b} (±${eps})`);
@@ -752,4 +753,176 @@ test('店名：去 # 与空白、按字符限长、空名用默认', () => {
     assert.equal(normalizeShopName(blank), normalizeShopName(''));
   }
   assert.equal(normalizeShopName('a\u0000\u202Eb'), 'ab');
+});
+
+// ── 特殊造型：公主切 ──────────────────────────────────────
+/** cuts: [x0, x1, y] 按顺序下刀，用真实切割逻辑；同一剪法换多个种子以覆盖发丝参差 */
+function styled(cuts, { targetY = TARGET, guideY = targetY, seed = 1 } = {}) {
+  const strands = createStrands(seeded(seed));
+  for (const [x0, x1, y] of cuts) for (const s of strands) cutStrand(s, x0, x1, y);
+  const score = scoreHaircut({ targetY, guideY, strands });
+  return { score, strands, ...diagnoseHaircut({ targetY, strands, score }) };
+}
+/** 居中的中间段，宽度为占全宽（232px）的比例 */
+const middle = (ratio, y = 280) => [300 - 116 * ratio, 300 + 116 * ratio, y];
+const eachSeed = (cuts, assertOn, opts) => { for (let seed = 1; seed <= 20; seed++) assertOn(styled(cuts, { ...opts, seed })); };
+const isHime = ({ score }, min = 70) => {
+  assert.equal(score.style?.id, 'hime');
+  assert.equal(score.style.name, '公主切');
+  assert.equal(score.total, score.style.total);
+  assert.equal(score.stars, 2);
+  assert.ok(score.total >= min && score.total <= 88, `${score.total}`);
+};
+/** 未识别：总分与星级都回到齐刘海原公式 */
+const notHime = ({ score, primary }) => {
+  assert.equal(score.style, null);
+  assert.equal(score.total, score.straightTotal);
+  assert.ok(score.total < 70, `${score.total}`);
+  assert.notEqual(primary.kind, STYLE_KIND);
+};
+
+test('公主切：两侧不剪、中间 50%~75% 齐平 = 82~88 分、2 星', () => {
+  for (const ratio of [0.5, 0.6, 0.75]) for (const y of [260, 280, 295]) eachSeed([middle(ratio, y)], (r) => isHime(r, 82));
+  // 剪得越短，弧段上同样的刀宽会剪到更多根；宽度比例按根数计，因此略有扣分
+  eachSeed([middle(0.6, 240)], (r) => isHime(r, 82));
+  eachSeed([middle(0.75, 240)], (r) => isHime(r, 70));
+});
+
+test('公主切：两侧对称修短同样成立', () => {
+  eachSeed([[0, 600, 320], middle(0.6, 270)], (r) => { isHime(r, 82); assert.equal(r.score.cutCount, 58); });
+});
+
+test('公主切：与目标长度、虚线高度无关，原字段保持齐刘海测量值', () => {
+  for (const targetY of [240, 285, 310]) for (const guideY of [150, 285, 400]) {
+    const { score, strands } = styled([middle(0.6)], { targetY, guideY });
+    isHime({ score }, 88);
+    near(score.memoryDiff, guideY - targetY);
+    assert.ok(score.unevenness > 40 && score.straightTotal === 0);
+    assert.deepEqual(recognizeStyle(strands), score.style);
+  }
+});
+
+test('公主切：稍窄但整齐仍算，分数低于理想宽度', () => {
+  eachSeed([middle(0.4)], (r) => { isHime(r, 71); assert.ok(r.score.total < 82, `${r.score.total}`); });
+});
+
+test('公主切：居中或偏心只剪一刀（55px）不触发', () => {
+  for (const x of [240, 272.5, 300]) eachSeed([[x, x + 55, 280]], notHime);
+});
+
+test('公主切：每侧漏剪 1~3 根的天线不误判', () => {
+  for (const count of [1, 2, 3]) for (const sides of ['left', 'right', 'both']) {
+    for (let seed = 1; seed <= 20; seed++) {
+      const r = haircut((i) => ((i < count && sides !== 'right') || (i > 57 - count && sides !== 'left') ? null : TARGET), { seed });
+      notHime(r);
+      if (sides !== 'both' || count === 1) assert.equal(r.primary.kind, KIND.ANTENNA);
+    }
+  }
+});
+
+test('公主切：中间过短（y < 230）或过长（y > 305）不算', () => {
+  for (const y of [200, 227, 309]) eachSeed([middle(0.6, y)], (r) => { notHime(r); assert.equal(r.score.total, 0); });
+});
+
+test('公主切：阶梯不足 20px 不算', () => {
+  for (const step of [12, 15, 18]) eachSeed([[0, 600, 300], middle(0.6, 300 - step)], notHime);
+});
+
+test('公主切：中间狗啃、两侧长短或宽窄明显不对称不算', () => {
+  eachSeed([[230, 265, 280], [265, 300, 290], [300, 335, 278], [335, 370, 292]], notHime);
+  eachSeed([[0, 300, 325], [300, 600, 300], middle(0.6, 265)], notHime);
+  eachSeed([[260, 400, 280]], notHime);
+});
+
+test('公主切：3 星齐刘海不被覆盖', () => {
+  for (const y of [240, 285, 305]) {
+    eachSeed([[0, 600, y]], ({ score, primary }) => {
+      assert.equal(score.style, null);
+      assert.equal(score.stars, 3);
+      assert.equal(primary.kind, KIND.PERFECT);
+    }, { targetY: y });
+  }
+});
+
+test('公主切帖子：专属文案，赞踩与热度完全复用 2 星档', () => {
+  const r = styled([middle(0.6)]);
+  assert.deepEqual({ primary: r.primary, secondary: r.secondary }, { primary: { kind: STYLE_KIND, style: 'hime' }, secondary: null });
+  const texts = new Set();
+  for (let seed = 0; seed < 60; seed++) {
+    const post = buildPost(r.score, r, seeded(seed));
+    assert.match(post.caption, /公主切/);
+    assert.match(post.hotComments[0].text, /公主切/);
+    assert.ok(post.likes > post.dislikes);
+    const { likes, dislikes, views, comments } = post;
+    assert.deepEqual({ likes, dislikes, views, comments }, audienceFor({ stars: 2, total: r.score.total }, seeded(seed)));
+    assert.equal(new Set(post.hotComments.map((c) => c.text)).size, post.hotComments.length);
+    for (const c of post.hotComments) { assert.doesNotMatch(c.text, /undefined|null|NaN/); texts.add(c.text); }
+  }
+  assert.ok(texts.size >= 6);
+});
+
+/** 按刀刃右端 x 依次下刀 */
+const snips = (list) => list.map(([x, y]) => [x - 55, x, y]);
+
+test('公主切：高弧段上发丝密集，单剪一刀仍不触发', () => {
+  for (const x of [328.61, 328.7, 328.8]) {
+    const r = styled(snips([[x, 230.1]]), { seed: 82 });
+    assert.ok(r.score.cutCount >= 20, `${r.score.cutCount}`);
+    notHime(r);
+  }
+  for (let y = 230; y <= 242; y += 2) for (let x = 285; x <= 370; x += 5) {
+    for (let seed = 70; seed < 90; seed++) notHime(styled(snips([[x, y]]), { seed }));
+  }
+  // 先整排剪齐两侧再居中补一刀，同样不算
+  for (let seed = 1; seed <= 20; seed++) notHime(styled([[0, 600, 300], ...snips([[328, 235]])], { seed }));
+});
+
+test('公主切：中间反复起伏达到狗啃标准不算，哪怕极差很小', () => {
+  for (const seed of [1, 2, 3, 4, 5, 82]) {
+    notHime(styled(snips([[380, 286.5], [355, 280], [305, 286.5], [275, 280]]), { seed }));
+  }
+  // 对照：同样的刀位，起伏不足 6px
+  for (const seed of [1, 2, 3, 4, 5, 82]) isHime(styled(snips([[380, 283], [355, 280], [305, 283], [275, 280]]), { seed }));
+});
+
+test('公主切：恰好压在高度与落差门槛上，不受弧段二分误差影响', () => {
+  const at = (y) => snips([[368, y], [340, y], [312, y], [287, y]]);
+  for (let seed = 1; seed <= 100; seed++) {
+    isHime(styled(at(230), { seed }));
+    notHime(styled(at(229.5), { seed }));
+  }
+  eachSeed([[0, 600, 335], ...at(305)], (r) => assert.equal(r.score.style?.id, 'hime'));
+  eachSeed(at(305.5), notHime);
+});
+
+test('造型：每个注册造型都有文案；缺文案或跨星级时退回该星级的通用口吻', () => {
+  const texts = (post) => [post.caption, ...post.hotComments.map((c) => c.text)];
+  for (const { id, name, evaluate } of REGISTRY) {
+    assert.ok(id && name && typeof evaluate === 'function');
+    const copies = Object.values(STYLED[id] ?? {});
+    assert.ok(copies.length, `${id} 没有文案`);
+    for (const { caption, comments } of copies) {
+      assert.ok(caption && comments.length >= 3 && comments.every(Boolean));
+      assert.equal(new Set(comments).size, comments.length);
+    }
+  }
+  for (const id of [...REGISTRY.map((s) => s.id), '未配文案']) for (const total of [0, 60, 80, 95]) {
+    const stars = starsFor(total), post = buildPost({ stars, total }, { primary: { kind: STYLE_KIND, style: id }, secondary: null }, seeded(1));
+    for (const text of texts(post)) assert.ok(text && !/undefined|null|NaN/.test(text));
+    assert.ok(stars <= 1 ? post.dislikes > post.likes : post.likes > post.dislikes);
+    assert.equal(/公主切/.test(post.caption), id === 'hime' && stars === 2);
+  }
+});
+
+test('造型：退化输入跳过识别，不抛错也不产生 NaN', () => {
+  const simple = Array.from({ length: 58 }, () => ({ isEdge: false, cutInArc: false, endY: 285, fullEnd: { y: 333 } }));
+  assert.equal(recognizeStyle(simple), null);
+  assert.equal(scoreHaircut({ targetY: 285, guideY: 285, strands: simple }).total, 100);
+  const few = createStrands(seeded(1)).filter((s) => !s.isEdge).slice(0, 8);
+  assert.equal(recognizeStyle(few), null);
+  const empty = scoreHaircut({ targetY: 285, guideY: 285, strands: [] });
+  assert.equal(empty.total, 0);
+  assert.equal(empty.style, null);
+  for (const [key, v] of Object.entries(empty)) if (typeof v === 'number') assert.ok(Number.isFinite(v), `${key} = ${v}`);
+  assert.equal(diagnoseHaircut({ targetY: 285, strands: [], score: empty }).primary.kind, KIND.BARELY_CUT);
 });

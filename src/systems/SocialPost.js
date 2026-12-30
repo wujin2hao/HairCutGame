@@ -1,6 +1,6 @@
 // 帖子内容：stars / total 决定赞踩与语气，诊断只决定聊什么。无 DOM 依赖，返回的全部文本都须以 textContent 写入。
 import { SHOP } from '../config.js';
-import { KIND } from './SocialDiagnosis.js';
+import { KIND, STYLE_KIND } from './SocialDiagnosis.js';
 
 const SIDE = { left: '左边', right: '右边' };
 const where = (d) => (d.side === 'middle' ? '正中间那根' : `${SIDE[d.side]}第 ${d.nth} 根`);
@@ -72,6 +72,19 @@ const PERFECT = {
   comments: ['这刘海是用激光水平仪剪的吧', '求店铺地址，现在就出门', '直线本线，强迫症看哭了', '理发师的手是焊在空中的吗'],
 };
 
+/** 特殊造型：先按 HairStyles 注册表的 id，再按星级取文案，缺了就退回该星级的通用文案。只聊成品造型与自由发挥，不提具体长度 */
+export const STYLED = {
+  hime: {
+    2: {
+      caption: '说好只修刘海，结果给我剪了个公主切……居然还挺好看？',
+      comments: [
+        '公主切！两边的层次好利落', '顾客：修个刘海。理发师：公主请坐', '没按要求剪，但我愿意原谅 TA',
+        '自由发挥还能这么对称，有点东西', '下次去是不是要先行礼',
+      ],
+    },
+  },
+};
+
 const SECONDARY = {
   collapsed: '前半段大师附体，后半段是不是手抽筋了',
   recovered: '后半段才睡醒是吧，前半段拿人家练手呢',
@@ -121,9 +134,16 @@ function shuffled(items, rng) {
   return a;
 }
 
+function copyFor(stars, primary) {
+  const styled = primary.kind === STYLE_KIND;
+  if (styled && STYLED[primary.style]?.[stars]) return STYLED[primary.style][stars];
+  if (stars === 3) return PERFECT;
+  return (stars === 2 ? MILD : HARSH)[styled ? KIND.SO_SO : primary.kind](primary);
+}
+
 export function buildPost(score, { primary, secondary }, rng = Math.random) {
   const { stars } = score;
-  const copy = stars === 3 ? PERFECT : (stars === 2 ? MILD : HARSH)[primary.kind](primary);
+  const copy = copyFor(stars, primary);
   const audience = audienceFor(score, rng);
   // 第一条固定为诊断热评（通常带真实数据），其余随机
   const [lead, ...rest] = copy.comments;
