@@ -1,27 +1,21 @@
 import './style.css';
-import portrait0 from '../../Assets/03.png';
-import portrait1 from '../../Assets/02.png';
-import portrait2 from '../../Assets/01.png';
-import portrait3 from '../../Assets/04.png';
+import { SHOP } from '../config.js';
 import { STATE } from '../stateMachine.js';
 import { ADVANCE } from '../systems/Physics.js';
+import { normalizeShopName } from '../systems/SocialPost.js';
 
-const REACTIONS = [
-  { img: portrait0, text: '我的刘海！！！' },
-  { img: portrait1, text: '呃……好像不太对……' },
-  { img: portrait2, text: '嗯，挺不错的～' },
-  { img: portrait3, text: '太完美了！就是这个！' },
-];
+const COUNT_UP_MS = 1100;
 
 const STEPS = [
   [STATE.GESTURING, '看比划'], [STATE.SETTING_GUIDE, '设虚线'],
-  [STATE.AIMING, '剪刘海'], [STATE.RESULT, '结算'],
+  [STATE.AIMING, '剪刘海'], [STATE.SELFIE, '自拍'], [STATE.RESULT, '结算'],
 ];
 
 const HINTS = {
   [STATE.GESTURING]: '看手势：停得最久、还会点头的那次才是想要的长度',
   [STATE.SETTING_GUIDE]: '把红色虚线拖到你记住的高度',
   [STATE.AIMING]: '按住 SPACE 抬升，按 J 剪断，沿着虚线剪过去',
+  [STATE.SELFIE]: '她要拍照发帖了…（任意键跳过）',
   [STATE.RESULT]: '',
 };
 
@@ -29,10 +23,12 @@ const TEMPLATE = `
   <header>
     <h1>✂ 剪刘海 3D</h1>
     <span class="customer"></span>
+    <label class="shop">店名 #<input type="text" maxlength="200" autocomplete="off" spellcheck="false" aria-label="理发店名"></label>
     <ol class="steps">${STEPS.map(([id, label]) => `<li data-step="${id}">${label}</li>`).join('')}</ol>
   </header>
   <main class="stage">
     <div class="view"></div>
+    <div class="flash" aria-hidden="true"></div>
     <div class="hint" role="status"></div>
     <button class="btn primary confirm" data-act="confirm" hidden>✓ 确认</button>
     <div class="keys" hidden>
@@ -51,9 +47,50 @@ const TEMPLATE = `
     <button class="btn" data-act="mute" aria-pressed="false">🔊 声音</button>
   </nav>`;
 
+/** 外层 .result 只负责定位且保持静止（镜头按它的矩形避让），入场动画与滚动都在内层手机上。
+    按钮不随手机移动：一开始就在最终位置，首帧即可点；手机里的 .dock 为它留位 */
+const POST_TEMPLATE = `
+<div class="shell">
+  <div class="bar" aria-hidden="true"><span class="clock"></span><i class="island"></i><span class="status">5G <i class="battery"></i></span></div>
+  <div class="screen" tabindex="0" role="region" aria-label="自拍帖子">
+    <p class="practice" hidden>调试 / 练习局（不计正式成绩）</p>
+    <div class="poster"><span class="avatar"></span><b class="name"></b><span class="ago">刚刚</span>
+      <span class="mini" aria-hidden="true"><span class="clock"></span> <i class="battery"></i></span></div>
+    <div class="post">
+      <div class="photo"></div>
+      <div class="verdict">
+        <div class="stars" role="img"></div>
+        <div class="score"><span></span> <small>分</small></div>
+        <div class="votes" aria-live="off">
+          <span class="like">👍 <b></b></span><span class="dislike">👎 <b></b></span>
+          <div class="ratio"><i></i></div>
+          <small>网友对这家店的评价</small>
+        </div>
+      </div>
+    </div>
+    <p class="caption"><span></span> <button class="tag" data-act="shop" title="修改店名"></button></p>
+    <p class="heat" aria-live="off">👀 <b class="views"></b> 浏览 · 💬 <b class="replies"></b> 评论</p>
+    <ul class="comments"></ul>
+    <details><summary>详细数据</summary><div class="numbers"></div></details>
+  </div>
+  <div class="dock"></div>
+  <i class="home" aria-hidden="true"></i>
+</div>
+<div class="actions">
+  <button class="btn" data-act="retry">重试本位</button>
+  <button class="btn primary" data-act="next">下一位顾客</button>
+</div>`;
+
+function loadShopName() {
+  try { return localStorage.getItem(SHOP.STORAGE_KEY); } catch { return null; }
+}
+function saveShopName(name) {
+  try { localStorage.setItem(SHOP.STORAGE_KEY, name); } catch { /* 隐私模式等：仅本次有效 */ }
+}
+
 const signed = (v) => `${Math.abs(v).toFixed(1)} px ${Math.abs(v) < 0.05 ? '' : v < 0 ? '偏短' : '偏长'}`;
 
-/** 纯 DOM 层。actions: { confirm, reset, skip, tilt, mode, debug, mute, retry, next, lift(on, source), snip(on, source) } */
+/** 纯 DOM 层。actions: { confirm, reset, skip, editShop, tilt, mode, debug, mute, retry, next, lift(on, source), snip(on, source) } */
 export class OverlayUI {
   constructor(root, actions) {
     this.root = root;
@@ -63,7 +100,7 @@ export class OverlayUI {
     this.el = {
       customer: $('.customer'), hint: $('.hint'), confirm: $('.confirm'), keys: $('.keys'),
       lift: $('.key.lift'), snip: $('.key.snip'), snipText: $('.key.snip span'),
-      debug: $('.debug'), result: $('.result'), skip: $('[data-act=skip]'), mode: $('[data-act=mode]'),
+      debug: $('.debug'), result: $('.result'), flash: $('.flash'), shop: $('.shop input'), skip: $('[data-act=skip]'), mode: $('[data-act=mode]'),
       tilt: $('[data-act=tilt]'), dbg: $('[data-act=debug]'), mute: $('[data-act=mute]'),
     };
 
@@ -74,8 +111,19 @@ export class OverlayUI {
       if (!btn) return;
       // 鼠标点击后不保留焦点，否则游戏中按 Space 会再次触发该按钮
       if (e.detail > 0) btn.blur();
-      actions[btn.dataset.act]();
+      if (btn.dataset.act === 'shop') { this.el.shop.focus(); this.el.shop.select(); }
+      else actions[btn.dataset.act]();
     }, { signal });
+    // 店名：输入时实时同步到帖子，离开输入框时规范化并保存
+    const { shop } = this.el;
+    this.shopName = normalizeShopName(loadShopName());
+    shop.value = this.shopName;
+    const commit = () => { this.shopName = normalizeShopName(shop.value); this.#syncTag(); };
+    for (const type of ['focus', 'input']) shop.addEventListener(type, () => actions.editShop(), { signal });
+    shop.addEventListener('input', (e) => { if (!e.isComposing) commit(); }, { signal });   // 输入法组字中不提交
+    shop.addEventListener('compositionend', commit, { signal });
+    shop.addEventListener('blur', () => { commit(); shop.value = this.shopName; saveShopName(this.shopName); }, { signal });
+    shop.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) shop.blur(); }, { signal });
     // 按键状态块同时是触屏按钮
     for (const name of ['lift', 'snip']) {
       const key = this.el[name];
@@ -100,9 +148,28 @@ export class OverlayUI {
     this.el.confirm.hidden = state !== STATE.SETTING_GUIDE;
     this.el.keys.hidden = state !== STATE.AIMING;
     this.el.skip.disabled = state !== STATE.GESTURING && state !== STATE.SETTING_GUIDE;
-    if (state !== STATE.RESULT) this.el.result.hidden = true;
+    if (state === STATE.AIMING) this.endShopEdit();
+    if (state !== STATE.RESULT) { this.el.result.hidden = true; cancelAnimationFrame(this.countFrame); }
     this.setCursor('');
   }
+
+  endShopEdit() { this.el.shop.blur(); }
+
+  /** 用户输入只经 textContent 进入页面 */
+  #syncTag() {
+    const tag = this.el.result.querySelector('.tag');
+    if (tag) tag.textContent = `#${this.shopName}`;
+  }
+
+  /** 快门闪光；重新插入节点以重播动画 */
+  flash() {
+    const next = this.el.flash.cloneNode();
+    next.classList.add('on');
+    this.el.flash.replaceWith(next);
+    this.el.flash = next;
+  }
+
+  clearFlash() { this.el.flash.classList.remove('on'); }
 
   setCustomer(name, number) { this.el.customer.textContent = `第 ${number} 位顾客 · ${name}`; }
 
@@ -129,8 +196,10 @@ export class OverlayUI {
     this.el.mute.setAttribute('aria-pressed', muted);
     this.el.mute.textContent = muted ? '🔇 静音' : '🔊 声音';
     this.el.mode.textContent = mode === ADVANCE.AUTO ? '🅰 自动推进' : '🅱 每剪推进';
-    this.el.debug.hidden = !debug;
   }
+
+  setPreview(on) { this.root.classList.toggle('previewing', on); }
+  setDebugVisible(on) { this.el.debug.hidden = !on; }
 
   setDebug(lines) { this.el.debug.textContent = lines.join('\n'); }
 
@@ -139,17 +208,49 @@ export class OverlayUI {
     return this.el.result.hidden ? null : this.el.result.getBoundingClientRect();
   }
 
-  showResult(r) {
-    const { img, text } = REACTIONS[r.stars];
-    const stars = [0, 1, 2].map((i) =>
+  /** r 评分结果；post 由 buildPost() 生成；photo 为自拍 canvas，拍照失败时为 null */
+  showResult(r, { customer, post, photo }) {
+    const { result } = this.el;
+    result.innerHTML = POST_TEMPLATE;
+    const $ = (sel) => result.querySelector(sel);
+    const text = (sel, value) => { $(sel).textContent = value; };
+
+    $('.practice').hidden = !r.practice;
+    const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+    for (const clock of result.querySelectorAll('.clock')) clock.textContent = now;
+    $('.shell').style.setProperty('--shell', customer.band);
+    text('.avatar', customer.name.at(-1));
+    $('.avatar').style.background = customer.band;
+    text('.name', customer.name);
+    $('.photo').classList.add(`star${r.stars}`);
+    if (photo) {
+      photo.setAttribute('role', 'img');
+      photo.setAttribute('aria-label', `${customer.name}剪完刘海的自拍`);
+      $('.photo').append(photo);
+    } else {
+      $('.photo').classList.add('missing');
+      text('.photo', '照片加载失败');
+    }
+
+    $('.stars').setAttribute('aria-label', `${r.stars} 星`);
+    $('.stars').innerHTML = [0, 1, 2].map((i) =>
       `<span class="${i < r.stars ? 'lit' : ''}" style="animation-delay:${0.15 + i * 0.13}s">★</span>`).join('');
+    text('.score span', r.total);
+    text('.caption span', post.caption);
+    this.#syncTag();
+    $('.ratio i').style.width = `${(post.likes / (post.likes + post.dislikes)) * 100}%`;
+    $('.comments').append(...post.hotComments.map((c) => {
+      const li = document.createElement('li');
+      const user = document.createElement('b'), body = document.createElement('span'), likes = document.createElement('small');
+      user.textContent = c.user;
+      body.textContent = c.text;
+      likes.textContent = `♥ ${c.likes.toLocaleString('zh-CN')}`;
+      li.append(user, body, likes);
+      return li;
+    }));
+
     const used = (source) => (r.lengthSource === source ? ' class="used"' : '');
-    this.el.result.innerHTML = `
-      ${r.practice ? '<p class="practice">调试 / 练习局（不计正式成绩）</p>' : ''}
-      <img src="${img}" alt="顾客表情">
-      <div class="stars" role="img" aria-label="${r.stars} 星">${stars}</div>
-      <div class="score">${r.total} <small>分</small></div>
-      <p class="quote">「${text}」</p>
+    $('.numbers').innerHTML = `
       <dl>
         <dt${used('memory')}>记忆虚线偏差</dt><dd>${signed(r.memoryDiff)}</dd>
         <dt${used('actual')}>实剪均值偏差</dt><dd>${signed(r.actualDiff)}</dd>
@@ -157,17 +258,31 @@ export class OverlayUI {
         <dt>已剪发丝</dt><dd>${r.cutCount} / ${r.strandCount}</dd>
         <dt>长度分 × 直线分</dt><dd>${(r.length * 100).toFixed(0)}% × ${(r.straight * 100).toFixed(0)}%</dd>
       </dl>
-      <p class="rule">长度分按两项偏差中较差的「${r.lengthSource === 'memory' ? '记忆虚线' : '实剪均值'}」计算，偏短按 1.5 倍计</p>
-      <div class="actions">
-        <button class="btn" data-act="retry">重试本位</button>
-        <button class="btn primary" data-act="next">下一位顾客</button>
-      </div>`;
-    this.el.result.hidden = false;
-    this.el.result.scrollTop = 0;
+      <p class="rule">长度分按两项偏差中较差的「${r.lengthSource === 'memory' ? '记忆虚线' : '实剪均值'}」计算，偏短按 1.5 倍计</p>`;
+
+    this.#countUp([
+      [$('.like b'), post.likes], [$('.dislike b'), post.dislikes], [$('.views'), post.views], [$('.replies'), post.comments],
+    ]);
+    result.hidden = false;
+  }
+
+  /** 数字滚动只改文本，不影响任何按钮 */
+  #countUp(items) {
+    cancelAnimationFrame(this.countFrame);
+    const show = (k) => { for (const [el, n] of items) el.textContent = Math.round(n * k).toLocaleString('zh-CN'); };
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { show(1); return; }
+    const t0 = performance.now();
+    const step = () => {
+      const t = Math.min(1, (performance.now() - t0) / COUNT_UP_MS);
+      show(1 - (1 - t) ** 3);
+      if (t < 1) this.countFrame = requestAnimationFrame(step);
+    };
+    step();
   }
 
   dispose() {
     this.abort.abort();
+    cancelAnimationFrame(this.countFrame);
     this.root.innerHTML = '';
   }
 }

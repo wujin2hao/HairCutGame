@@ -138,6 +138,18 @@ export function cutStrand(s, bladeX0, bladeX1, bladeY) {
   return removed;
 }
 
+/** 每根边缘填充发丝对应的相邻（X 最近）主发丝 */
+export function linkEdges(strands) {
+  const main = strands.filter((s) => !s.isEdge);
+  const gap = (a, b) => Math.abs(a.arcEnd.x - b.arcEnd.x);
+  return new Map(strands.filter((s) => s.isEdge)
+    .map((edge) => [edge, main.reduce((best, s) => (gap(s, edge) < gap(best, edge) ? s : best))]));
+}
+
+/** 边缘填充发丝不计分，刀刃差一点没碰到时也不应留成长须：剪齐到相邻主发丝。返回值同 cutStrand */
+export const trimEdge = (edge, neighbor) =>
+  (isCut(neighbor) ? cutStrand(edge, -Infinity, Infinity, tipY(neighbor)) : null);
+
 const hasStraight = (s) => s.endY - s.arcEnd.y > EPS_Y;
 
 /** 最左侧可剪发丝的 X；螺丝越过它之后就不可能再剪到任何头发 */

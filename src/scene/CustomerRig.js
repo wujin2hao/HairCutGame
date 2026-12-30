@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { toWorldY } from '../config.js';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { INK, capsuleCurve, disposeTree, ellipsoid, flat, inkMesh, toon } from './toon.js';
 
 const HEAD = { x: 300, y: 300, rx: 108, ry: 136, rz: 95 };
@@ -93,11 +94,15 @@ export class CustomerRig {
     this.nodAmount = 0;
     this.swayAmount = 0;
     this.nodding = false;
+    this.upright = false;    // 自拍时不歪头，避免抵消刘海本身的倾斜
+    this.turnTarget = 0;     // 自拍时朝手机转头
+    this.turn = 0;
     this.still = false;      // 切割相关阶段头部保持静止，保证与逻辑平面零偏差
 
     this.#buildHead();
     this.#buildBackHair();
     this.#buildBody();
+    this.#buildLap();
     this.setExpression('idle');
   }
 
@@ -247,6 +252,25 @@ export class CustomerRig {
     place(inkMesh(new THREE.CylinderGeometry(52.5, 52.5, 6, 48), this.band, { ink: 0 }), 488, 0.64);
   }
 
+  /** 坐姿的下半身：正面游戏视角基本看不到，自拍的广角俯拍会露出来 */
+  #buildLap() {
+    const box = (w, h, d, r, x, y, z) => {
+      const m = inkMesh(new RoundedBoxGeometry(w, h, d, 6, r), this.cloth, { ink: 4 });
+      m.position.set(x, y, z);
+      this.body.add(m);
+    };
+    box(330, 130, 340, 60, 0, -455, 85);    // 盖住大腿的围布
+    box(318, 250, 74, 34, 0, -545, 232);    // 垂在膝前
+    const skin = toon(SKIN), shoe = toon('#5b4650');
+    for (const side of [-1, 1]) {
+      this.body.add(capsuleCurve([[-640, 232], [-700, 236], [-765, 240]]
+        .map(([y, z]) => new THREE.Vector3(side * 62, y, z)), 24, skin, { ink: 3.5, segments: 8 }));
+      const foot = inkMesh(ellipsoid(36, 26, 56), shoe);
+      foot.position.set(side * 62, -786, 262);
+      this.body.add(foot);
+    }
+  }
+
   setCustomer({ hue, band, cloth, blush }) {
     this.band.color.set(band);
     this.cloth.color.set(cloth);
@@ -302,7 +326,9 @@ export class CustomerRig {
     if (this.expression === 'cry') rz = Math.sin(rt * 24) * 0.012;
     if (this.still) { y *= this.swayAmount; rx *= this.swayAmount; rz *= this.swayAmount; }
     this.neck.position.y = toWorldY(NECK_PIVOT_Y) + y;
-    this.neck.rotation.set(rx, 0, rz);
+    this.turn += (this.turnTarget - this.turn) * Math.min(1, dt * 7);
+    if (Math.abs(this.turnTarget - this.turn) < 1e-4) this.turn = this.turnTarget;
+    this.neck.rotation.set(rx, this.turn, this.upright ? 0 : rz);
 
     for (const t of this.tears) {
       if (!t.visible) continue;
@@ -313,6 +339,20 @@ export class CustomerRig {
       t.position.copy(onFace(x, -38 - k * 58, 2));
       t.scale.setScalar(Math.sin(k * Math.PI) * 0.9 + 0.1);
     }
+  }
+
+  /** 立即转回正面（新一局开始时调用） */
+  faceFront() { this.turn = this.turnTarget = 0; }
+
+  /** 临时摆正头部并居中（入场滑入时也能拍到人）供拍照；返回复原函数 */
+  neutralize() {
+    const saved = this.neck.rotation.clone(), { x } = this.root.position;
+    this.neck.rotation.set(0, 0, 0);
+    this.root.position.x = 0;
+    return () => {
+      this.neck.rotation.copy(saved);
+      this.root.position.x = x;
+    };
   }
 
   dispose() { disposeTree(this.root); }

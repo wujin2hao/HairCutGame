@@ -76,6 +76,57 @@ export const SCORING = {
   overCutPenalty: 1.5,
 };
 
+/** 发型诊断阈值（px 为逻辑坐标）。均为设计初值，待试玩校准 */
+export const DIAGNOSIS = {
+  barelyCutRatio: 0.6,    // 剪到的主发丝不超过此比例 = 没剪 / 剪一半
+  hardlyCutRatio: 0.2,    // 不超过此比例 = 几乎没动剪刀，否则算剪到一半
+  antennaPx: 12,          // 比整体趋势长出这么多才算漏网长须
+  antennaMax: 3,
+  antennaGap: 8,          // 最短的长须也要比其余发丝长出这么多
+  antennaBodyRange: 24,   // 其余发丝太乱时，长须不再是重点
+  middleSpan: 2,          // 距正中不超过几根时称「正中间」
+  choppyAmplitude: 6,     // 小于此幅度的起伏视为同一平台
+  choppyReversals: 2,
+  slopeDrop: 5,           // 左右两端的总落差
+  slopeShare: 0.6,        // 落差须占总起伏的比例，否则不是「斜」而是「乱」
+  tooShortPx: 15,
+  browY: 265,             // 眉毛所在高度
+  neatRange: 8,
+  wrongLengthPx: 5,
+  halfNeatRange: 6,
+  halfGap: 10,
+};
+
+export const SELFIE = {
+  SHUTTER_AT: 1.25,       // 晚于发梢回弹
+  DURATION: 1.65,
+  SKIP_GUARD: 0.4,        // 剪到最后一刻的连按不应误跳过
+  /** 观众看到的第三人称镜头：绕女生头部中心转到她的右上方。角度为弧度，坐标为世界坐标，ZOOM 越大越近 */
+  ORBIT: { AZIMUTH: 0.69, ELEVATION: 0.47, ZOOM: 0.6, FOCUS: [41, 0, 17], TIME: 0.15 },
+  RAISE_TIME: 0.55,
+  /** 手机：放在她的左前方画面外侧；YAW 比真实朝向更偏观众，避免只看到一条窄边 */
+  PHONE: { POSITION: [-150, -20, 260], YAW: -0.2, ROLL: 0.08, DROP: 380 },
+  /** 快门闪光：LIGHT 为点光源强度，SHAKE 为低星时手机发抖的幅度 */
+  FLASH: { TIME: 0.35, STAR_TIME: 0.25, LIGHT: 2.6, RANGE: 620 },
+  SHAKE: 3.5,
+  STILL_SHIFT: -80,       // 减少动态效果时镜头不转，手机外移以免挡脸
+  HEAD_TURN: 0.07,        // 微转头，正值朝观众镜头一侧
+  // 以下为后台拍照用的透视相机
+  SIZE: 640,
+  FOV: 46,
+  DISTANCE: 550,
+  FOCUS: [-11, -35, 60],    // 世界坐标
+  /** 按星级的机位：offset 为相机相对正前方的偏移，roll 为歪头角度，ghost 为手抖重影。低星不歪头，否则会抵消刘海本身的倾斜 */
+  POSES: [
+    { offset: [25, -45], roll: 0, ghost: 4 },
+    { offset: [15, -25], roll: 0, ghost: 0 },
+    { offset: [0, 20], roll: 0, ghost: 0 },
+    { offset: [-70, 80], roll: 0.06, ghost: 0 },
+  ],
+};
+
+export const SHOP = { DEFAULT_NAME: 'Tony物理理发店', MAX_LENGTH: 16, MAX_UNITS: 180, STORAGE_KEY: 'haircut.shopName' };
+
 export const VIEW = {
   WIDTH: 620,
   HEIGHT: 520,

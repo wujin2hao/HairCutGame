@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CUSTOMERS, GESTURE, HAIR, PHYSICS, SCISSOR, SCORING } from '../src/config.js';
+import { CUSTOMERS, GESTURE, HAIR, PHYSICS, SCISSOR, SCORING, SELFIE } from '../src/config.js';
 import { STATE, StateMachine } from '../src/stateMachine.js';
 import { GesturePlayer, buildGestureSequence } from '../src/systems/Gesture.js';
 import {
-  bezierAt, bladeRange, createStrands, cutStrand, deCasteljauLeft, findArcT, isCut, leftmostX, makeStrand, pointAtY, restoreStrand,
-  strandPolyline, tipY,
+  bezierAt, bladeRange, createStrands, cutStrand, deCasteljauLeft, findArcT, isCut, leftmostX, linkEdges, makeStrand, pointAtY, restoreStrand,
+  strandPolyline, tipY, trimEdge,
 } from '../src/systems/HairLogic.js';
 import {
   ADVANCE, createScissorState, isPassComplete, pressScissor, queueAdvance, releaseScissor, stepFinish, stepScissor,
 } from '../src/systems/Physics.js';
 import { SoundFX } from '../src/systems/SoundFX.js';
+import { KIND, countReversals, diagnoseHaircut } from '../src/systems/SocialDiagnosis.js';
+import { audienceFor, buildPost, normalizeShopName } from '../src/systems/SocialPost.js';
 import { lengthDeviation, scoreHaircut, starsFor } from '../src/systems/Scoring.js';
 
 const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) <= eps, `${a} !≈ ${b} (±${eps})`);
@@ -557,4 +559,197 @@ test('收尾：A / B 版最后一剪都完整合拢并保持后才张开', () =>
       assert.ok(sc.open && sc.openAmt > 0.9, '淡出结束前重新张开');
     }
   }
+});
+
+test('自拍机位：用户确认的参数不得改动', () => {
+  const { ORBIT, HEAD_TURN, FOV, DISTANCE, FOCUS } = SELFIE;
+  assert.deepEqual({ ORBIT, HEAD_TURN, FOV, DISTANCE, FOCUS }, {
+    ORBIT: { AZIMUTH: 0.69, ELEVATION: 0.47, ZOOM: 0.6, FOCUS: [41, 0, 17], TIME: 0.15 },
+    HEAD_TURN: 0.07, FOV: 46, DISTANCE: 550, FOCUS: [-11, -35, 60],
+  });
+});
+
+// ── 发型诊断与帖子 ────────────────────────────────────────
+const TARGET = 285;
+/** 按画面从左到右的序号逐根剪到 heightAt(i)；返回 null 表示不剪 */
+function haircut(heightAt, { targetY = TARGET, guideY = targetY, seed = 1 } = {}) {
+  const strands = createStrands(seeded(seed));
+  strands.filter((s) => !s.isEdge).sort((a, b) => a.arcEnd.x - b.arcEnd.x).forEach((s, i) => {
+    const y = heightAt(i);
+    if (y !== null) cutStrand(s, 0, 600, y);
+  });
+  const score = scoreHaircut({ targetY, guideY, strands });
+  return { score, ...diagnoseHaircut({ targetY, strands, score }) };
+}
+
+test('诊断：完美 = 3 星专用，无副诊断', () => {
+  const r = haircut(() => TARGET);
+  assert.equal(r.score.stars, 3);
+  assert.deepEqual(r.primary, { kind: KIND.PERFECT });
+  assert.equal(r.secondary, null);
+});
+
+test('诊断：没剪 / 剪一半', () => {
+  assert.deepEqual(haircut(() => null).primary, { kind: KIND.BARELY_CUT, cutCount: 0, uncutCount: 58, half: false });
+  assert.deepEqual(haircut((i) => (i >= 29 ? TARGET : null)).primary, { kind: KIND.BARELY_CUT, cutCount: 29, uncutCount: 29, half: true });
+  const few = haircut((i) => (i > 54 ? TARGET : null));
+  const post = buildPost(few.score, few, seeded(3));
+  assert.match(post.caption, /剪了 3 根/);
+  assert.doesNotMatch(post.caption, /一半/);
+});
+
+test('诊断：天线按照片方位计数，左右各自从外侧数', () => {
+  const antenna = (...missed) => haircut((i) => (missed.includes(i) ? null : TARGET)).primary;
+  assert.deepEqual(antenna(2), { kind: KIND.ANTENNA, strands: 1, neat: true, side: 'left', nth: 3 });
+  assert.deepEqual(antenna(57), { kind: KIND.ANTENNA, strands: 1, neat: true, side: 'right', nth: 1 });
+  assert.equal(antenna(28).side, 'middle');
+  assert.equal(antenna(10, 30, 50).strands, 3);
+  assert.notEqual(antenna(10, 20, 30, 50).kind, KIND.ANTENNA);
+});
+
+test('诊断：主体不齐时不说「就差一根」', () => {
+  const r = haircut((i) => (i === 5 ? null : TARGET + (i >= 29 ? 12 : 0)));
+  assert.equal(r.primary.kind, KIND.ANTENNA);
+  assert.equal(r.primary.neat, false);
+  assert.doesNotMatch(buildPost(r.score, r, seeded(1)).caption, /就差/);
+});
+
+test('诊断：恰好压在阈值上时，弧段二分误差不改变结论', () => {
+  for (const eps of [-2e-5, 0, 2e-5]) {
+    assert.equal(haircut(() => 250 + eps, { targetY: 265 }).primary.kind, KIND.TOO_SHORT, `${eps}`);
+    assert.equal(haircut(() => 265 + eps, { targetY: 290 }).primary.aboveBrow, false, `${eps}`);
+  }
+});
+
+test('边缘填充发丝：真实刀宽剪完满分后不留长须，且不越过相邻主发丝', () => {
+  for (const rng of [() => 0.1, () => 0.9, seeded(1), seeded(2), seeded(3)]) {
+    for (const y of [285, 272, 271.5, 271, 270.5, 270, 255]) {   // 含弧段与直线段交界
+      const strands = createStrands(rng), links = linkEdges(strands);
+      assert.equal(links.size, 8);
+      for (let x = 415.5; x > 150; x -= 40) {
+        strands.forEach((s) => cutStrand(s, x - 55, x, y));
+        for (const [edge, neighbor] of links) trimEdge(edge, neighbor);
+      }
+      for (const [edge, neighbor] of links) {
+        if (isCut(neighbor)) assert.ok(tipY(edge) <= tipY(neighbor) + 0.01, `${tipY(edge)} > ${tipY(neighbor)}`);
+        else assert.equal(isCut(edge) && tipY(edge) > y + 1, false);
+      }
+    }
+  }
+  const strands = createStrands(() => 0.1), links = linkEdges(strands);
+  for (const [edge, neighbor] of links) assert.equal(trimEdge(edge, neighbor), null, '相邻主发丝没剪时不动');
+});
+
+test('诊断：滑滑梯方向（Y 向下，右侧更低 = 右侧更长）', () => {
+  assert.deepEqual(haircut((i) => 270 + i * 0.5).primary, { kind: KIND.SLOPE, longSide: 'right' });
+  assert.deepEqual(haircut((i) => 300 - i * 0.5).primary, { kind: KIND.SLOPE, longSide: 'left' });
+});
+
+test('诊断：台阶状起伏判为狗啃，单次台阶不算', () => {
+  assert.equal(haircut((i) => TARGET + (Math.floor(i / 12) % 2) * 14).primary.kind, KIND.CHOPPY);
+  assert.notEqual(haircut((i) => TARGET + (i < 29 ? 0 : 14)).primary.kind, KIND.CHOPPY);
+});
+
+test('诊断：反转计数忽略小幅抖动与平台', () => {
+  assert.equal(countReversals([0, 0, 5, 0, 5, 0], 6), 0);
+  assert.equal(countReversals([0, 0, 8, 8, 16], 6), 0);
+  assert.equal(countReversals([0, 8, 8, 0], 6), 1);
+  assert.equal(countReversals([0, 10, 0, 10, 0], 6), 3);
+  assert.equal(countReversals([10, 7, 4, 1, 4, 7, 10], 6), 1);
+});
+
+test('诊断：太短、眉上与整齐但长度不对', () => {
+  assert.deepEqual(haircut(() => 268).primary, { kind: KIND.TOO_SHORT, aboveBrow: false });
+  assert.deepEqual(haircut(() => 250).primary, { kind: KIND.TOO_SHORT, aboveBrow: true });
+  assert.deepEqual(haircut(() => TARGET + 20).primary, { kind: KIND.WRONG_LENGTH, direction: 'long' });
+  assert.deepEqual(haircut(() => TARGET - 9).primary, { kind: KIND.WRONG_LENGTH, direction: 'short' });
+});
+
+test('诊断：没听懂要求仅在虚线确实拉低星级、成品本身不错时出现', () => {
+  const missed = haircut(() => TARGET, { guideY: TARGET + 20 });
+  assert.equal(missed.score.stars, 0);
+  assert.equal(missed.primary.kind, KIND.NOT_LISTENED);
+  assert.equal(haircut(() => TARGET, { guideY: TARGET + 6 }).primary.kind, KIND.NOT_LISTENED);
+  // 虚线也错，但成品自己就不行：说成品的问题
+  assert.equal(haircut(() => TARGET + 20, { guideY: TARGET + 25 }).primary.kind, KIND.WRONG_LENGTH);
+  // 低星但与虚线无关
+  assert.notEqual(haircut((i) => 270 + i * 0.5).primary.kind, KIND.NOT_LISTENED);
+});
+
+test('诊断：各项都差一点时有兜底', () => {
+  const r = haircut((i) => TARGET + 3 + (i === 20 ? 5 : 0) + (i === 40 ? -4 : 0));
+  assert.ok(r.score.stars < 3);
+  assert.equal(r.primary.kind, KIND.SO_SO);
+});
+
+test('诊断：右半区先剪，右稳左崩 = 先稳后崩', () => {
+  const messy = (i) => TARGET + (Math.floor(i / 5) % 2) * 14;
+  assert.equal(haircut((i) => (i >= 29 ? TARGET : messy(i))).secondary.kind, 'collapsed');
+  assert.equal(haircut((i) => (i < 29 ? TARGET : messy(i))).secondary.kind, 'recovered');
+  assert.equal(haircut((i) => (i === 5 ? null : TARGET)).secondary, null, '一根天线不算半边崩');
+});
+
+test('帖子：没听懂要求只吐槽沟通，不嘲外观', () => {
+  for (const off of [20, 9]) {
+    const r = haircut(() => TARGET, { guideY: TARGET + off });
+    assert.equal(r.primary.kind, KIND.NOT_LISTENED);
+    assert.ok(r.score.stars <= 1);
+    for (let seed = 0; seed < 60; seed++) {
+      const post = buildPost(r.score, r, seeded(seed));
+      assert.ok(post.dislikes > post.likes);
+      for (const { text } of post.hotComments) assert.match(text, /沟通|比划|耳朵|照片去|写在纸上/);
+    }
+  }
+});
+
+test('帖子：随机源取到边界值也不越界', () => {
+  const r = haircut(() => TARGET);
+  for (const v of [0, 1]) {
+    for (const c of buildPost(r.score, r, () => v).hotComments) assert.ok(c.user && c.text && Number.isFinite(c.likes));
+  }
+});
+
+test('帖子：任意剪法下星级与舆论一致，且诊断都有对应文案', () => {
+  const rng = seeded(7), seen = new Set();
+  for (let n = 0; n < 1500; n++) {
+    const targetY = 240 + rng() * 70, amp = rng() ** 3 * 40, tilt = (rng() - 0.5) * rng() * 40;
+    const off = (rng() - 0.5) * rng() * 50, miss = rng() < 0.3 ? rng() * 0.6 : 0, step = 3 + Math.floor(rng() * 15);
+    const levels = Array.from({ length: 58 }, () => (rng() - 0.5) * amp);
+    const r = haircut((i) => (rng() < miss ? null : targetY + off + levels[Math.floor(i / step)] + tilt * (i / 57 - 0.5)),
+      { targetY, guideY: targetY + (rng() - 0.5) * rng() * 40, seed: n });
+    const { stars, total } = r.score;
+    const post = buildPost(r.score, r, rng);
+    seen.add(`${Math.min(2, stars)}:${r.primary.kind}`);
+    assert.ok(stars <= 1 ? post.dislikes > post.likes : post.likes > post.dislikes, `${total} 分 ${post.likes}/${post.dislikes}`);
+    assert.equal(r.primary.kind === KIND.PERFECT, stars === 3);
+    if (stars >= 2) assert.equal(r.secondary, null);
+    for (const text of [post.caption, ...post.hotComments.map((c) => c.text)]) assert.doesNotMatch(text, /undefined|null|NaN/);
+    assert.equal(new Set(post.hotComments.map((c) => c.text)).size, post.hotComments.length);
+  }
+  for (const kind of Object.values(KIND)) if (kind !== KIND.PERFECT) assert.ok(seen.has(`0:${kind}`), `0 星未覆盖 ${kind}`);
+});
+
+test('帖子：每个分数都满足赞踩约束，好评率随分数不降', () => {
+  let last = -1;
+  for (let total = 0; total <= 100; total++) {
+    const stars = starsFor(total), a = audienceFor({ stars, total }, () => 0.5);
+    assert.ok(stars <= 1 ? a.dislikes > a.likes : a.likes > a.dislikes, `${total}`);
+    const rate = a.likes / (a.likes + a.dislikes);
+    assert.ok(rate >= last - 0.01, `${total}: ${rate} < ${last}`);
+    last = rate;
+  }
+  const heat = (total) => audienceFor({ stars: starsFor(total), total }, () => 0.5).views;
+  assert.ok(heat(0) > heat(60) && heat(100) > heat(60), '神作与灾难都比平庸热闹');
+});
+
+test('店名：去 # 与空白、按字符限长、空名用默认', () => {
+  assert.equal(normalizeShopName('  ##\uFF03 小剪刀  沙龙 '), '小剪刀 沙龙');
+  assert.equal(normalizeShopName('   '), normalizeShopName(null));
+  assert.equal(normalizeShopName('✂️😀'.repeat(20)), '✂️😀'.repeat(8));
+  const family = '👨\u200D👩\u200D👧';
+  assert.equal(normalizeShopName(family + '店'), family + '店');
+  for (const blank of ['\u200B\u200D', '\uFE0F', '\u3164', '\u2800 ', 'e' + '\u0301'.repeat(500)]) {
+    assert.equal(normalizeShopName(blank), normalizeShopName(''));
+  }
+  assert.equal(normalizeShopName('a\u0000\u202Eb'), 'ab');
 });

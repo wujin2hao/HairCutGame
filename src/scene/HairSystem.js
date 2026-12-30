@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { HAIR, toWorldX, toWorldY } from '../config.js';
-import { createStrands, cutStrand, isCut, pointAtY, restoreStrand, strandPolyline, tipY } from '../systems/HairLogic.js';
+import { createStrands, cutStrand, isCut, linkEdges, pointAtY, restoreStrand, strandPolyline, tipY, trimEdge } from '../systems/HairLogic.js';
 import { toon } from './toon.js';
 
 const RINGS = 24;             // 每根发丝的截面数（切割后不变，原地更新）
@@ -132,6 +132,7 @@ export class HairSystem {
   regenerate(hue) {
     this.baseHue = hue;
     this.strands = createStrands();
+    this.edgeNeighbors = linkEdges(this.strands);
     this.#resetAll();
   }
 
@@ -154,15 +155,16 @@ export class HairSystem {
   /** 返回本次剪断的根数 */
   cut({ x0, x1, y }) {
     let hits = 0;
-    this.strands.forEach((s, i) => {
-      const removed = cutStrand(s, x0, x1, y);
+    const apply = (s, i, removed) => {
       if (!removed) return;
       hits++;
       s.swayTime = SWAY_TIME;
       s.swayDir = Math.random() < 0.5 ? -1 : 1;
       this.#writeStrand(s, i);
       this.#spawnPiece(s, removed);
-    });
+    };
+    this.strands.forEach((s, i) => apply(s, i, cutStrand(s, x0, x1, y)));
+    this.strands.forEach((s, i) => { if (s.isEdge) apply(s, i, trimEdge(s, this.edgeNeighbors.get(s))); });
     if (hits) {
       this.#writeLining();
       this.#flush();
@@ -264,6 +266,18 @@ export class HairSystem {
       this.#disposePiece(p);
       return false;
     });
+  }
+
+  /** 立即结束发梢回弹（拍照前调用） */
+  settle() {
+    let dirty = false;
+    this.strands.forEach((s, i) => {
+      if (s.swayTime <= 0) return;
+      s.swayTime = 0;
+      this.#writeStrand(s, i);
+      dirty = true;
+    });
+    if (dirty) this.#flush();
   }
 
   #disposePiece(p) {

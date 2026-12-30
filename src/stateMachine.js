@@ -2,6 +2,7 @@ export const STATE = Object.freeze({
   GESTURING: 'GESTURING',
   SETTING_GUIDE: 'SETTING_GUIDE',
   AIMING: 'AIMING',
+  SELFIE: 'SELFIE',
   RESULT: 'RESULT',
 });
 

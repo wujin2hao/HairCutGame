@@ -1,0 +1,19 @@
+.tuner {
+  position: absolute; right: 14px; top: 14px; width: 372px; max-height: calc(100% - 28px); overflow: auto; z-index: 5;
+  padding: 10px 12px; font-size: 12px; background: #fffffff2; border: 2px solid var(--ink); border-radius: 12px; box-shadow: 4px 4px 0 var(--ink);
+}
+.tuner-head, .tuner-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.tuner-head { position: sticky; top: -10px; z-index: 1; justify-content: space-between; margin: -10px 0 0; padding: 10px 0 8px; font-size: 14px; background: #fff; }
+.tuner .btn { padding: 5px 10px; font-size: 12px; box-shadow: 2px 2px 0 var(--ink); }
+.tuner-row .btn { flex: 1; }
+.tuner label { display: grid; grid-template-columns: 104px 1fr 54px 30px; align-items: center; gap: 6px; min-height: 26px; }
+.tuner input { min-width: 0; font: inherit; }
+.tuner input[type='number'] { padding: 2px 3px; border: 1.5px solid #cfc5b6; border-radius: 5px; }
+.tuner output { text-align: right; color: #6d6459; }
+.tuner summary { cursor: pointer; margin: 6px 0; font-weight: 700; }
+.tuner-photo { text-align: center; color: #a8324a; }
+.tuner-photo canvas { display: block; width: 150px; margin: 6px auto; border: 2px solid var(--ink); border-radius: 8px; }
+.tuner-note { margin: 4px 0; color: #a8324a; }
+.tuner-foot { position: sticky; bottom: -10px; margin: 8px 0 0; padding: 6px 0 10px; background: #fff; }
+.tuner textarea { width: 100%; font: 11px/1.4 Consolas, monospace; }
+@container (max-width: 700px) { .tuner { top: auto; bottom: 8px; right: 8px; left: 8px; width: auto; max-height: 42%; } }

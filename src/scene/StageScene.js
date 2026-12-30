@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import { CUT_PLANE_Z, VIEW, fromWorldX, fromWorldY, toWorldX, toWorldY } from '../config.js';
+import { CUT_PLANE_Z, SELFIE, VIEW, fromWorldX, fromWorldY, toWorldX, toWorldY } from '../config.js';
 import { disposeToon, disposeTree, ellipsoid, flat, inkMesh, toon } from './toon.js';
 
 const BG = '#f6f1e8';
@@ -31,9 +31,15 @@ export class StageScene {
     this.pivot = new THREE.Vector3(toWorldX(VIEW.CENTER_X), toWorldY(VIEW.CENTER_Y), CUT_PLANE_Z);
     this.tilt = 0;          // 0 = 正面游戏视角，1 = 3/4 展示视角
     this.tiltTarget = 0;
+    this.orbit = 0;         // 自拍环绕，叠加在 tilt 之上：0 = 不影响，1 = 她的右上方
+    this.orbitTarget = 0;
+    this.focus = this.pivot.clone();   // 当前注视点
     /** 当前取景：units 每像素世界单位；x / y 画面内容的像素偏移（右 / 下为正） */
     this.framing = null;
     this.obstacle = null;   // 遮挡画面的面板（客户区矩形）
+
+    /** 后台拍照用的透视相机，只在 captureSelfie() 内使用 */
+    this.selfieCamera = new THREE.PerspectiveCamera(SELFIE.FOV, 1, 10, 4000);
 
     this.raycaster = new THREE.Raycaster();
     this.cutPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -CUT_PLANE_Z);
@@ -76,7 +82,7 @@ export class StageScene {
     const wall = new THREE.Mesh(new THREE.PlaneGeometry(3600, 2400), flat(BG, { fog: false }));
     wall.position.z = -520;
     salon.add(wall);
-    add(new THREE.BoxGeometry(3600, 700, 10), '#eed9c4', 300, 850, -500);
+    add(new THREE.BoxGeometry(3600, 700, 10), '#eed9c4', 300, 850, -500);   // 腰板
     add(new THREE.BoxGeometry(3600, 14, 26), '#e2c3a8', 300, 500, -490);
 
     // 镜框 + 镜面 + 高光
@@ -108,6 +114,20 @@ export class StageScene {
     add(new RoundedBoxGeometry(450, 330, 50, 6, 24), '#ea8d85', 300, 640, -190, { ink: 3.5, receive: true });
     add(new RoundedBoxGeometry(390, 280, 20, 5, 10), '#f3aaa0', 300, 645, -162, { ink: 0, receive: true });
 
+    // 座面、扶手、底座、脚踏与地面：只有自拍的广角俯拍才看得到
+    add(new RoundedBoxGeometry(450, 90, 420, 6, 30), '#ea8d85', 300, 835, 5, { ink: 3.5, receive: true });
+    for (const side of [-1, 1]) {
+      add(new RoundedBoxGeometry(52, 34, 330, 5, 15), '#f3aaa0', 300 + side * 232, 700, 0, { ink: 3.5 });
+      add(new RoundedBoxGeometry(26, 120, 60, 4, 10), '#d9cfc6', 300 + side * 232, 770, -60, { ink: 3 });
+    }
+    add(new THREE.CylinderGeometry(42, 42, 190, 32), '#d9cfc6', 300, 965, 0, { ink: 3.5 });
+    add(new THREE.CylinderGeometry(175, 190, 26, 48), '#cfc4ba', 300, 1072, 0, { ink: 3.5 });
+    add(new RoundedBoxGeometry(250, 22, 130, 4, 10), '#d9cfc6', 300, 1068, 262, { ink: 3.5 });
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(6000, 4000), toon('#f0dcc8'));
+    floor.rotation.x = -Math.PI / 2;
+    floor.position.set(0, toWorldY(1086), 1400);
+    salon.add(floor);
+
     this.scene.add(salon);
   }
 
@@ -126,7 +146,7 @@ export class StageScene {
     const out = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
     const p = new THREE.Vector3();
     for (const x of FACE.x) for (const y of FACE.y) for (const z of FACE.z) {
-      p.set(x, y, z).sub(this.pivot);
+      p.set(x, y, z).sub(this.focus);
       const u = p.dot(right), v = p.dot(up);
       out.x0 = Math.min(out.x0, u); out.x1 = Math.max(out.x1, u);
       out.y0 = Math.min(out.y0, v); out.y1 = Math.max(out.y1, v);
@@ -160,9 +180,18 @@ export class StageScene {
     return { units, x, y };
   }
 
+  /** 0~1 的环绕进度（缓入缓出） */
+  get #orbitEase() { return this.orbit * this.orbit * (3 - 2 * this.orbit); }
+
+  /** 实际取景：在 framing 上叠加自拍环绕的缩放 */
+  get #view() {
+    const { units, x, y } = this.framing;
+    return { units: units / THREE.MathUtils.lerp(1, SELFIE.ORBIT.ZOOM, this.#orbitEase), x, y };
+  }
+
   /** 头部包围盒的屏幕矩形 */
   faceScreenRect() {
-    const f = this.#faceExtent(), { units, x, y } = this.framing;
+    const f = this.#faceExtent(), { units, x, y } = this.#view;
     const r = this.canvas.getBoundingClientRect();
     const cx = r.left + r.width / 2 + x, cy = r.top + r.height / 2 + y;
     return { left: cx + f.x0 / units, right: cx + f.x1 / units, top: cy - f.y1 / units, bottom: cy - f.y0 / units };
@@ -170,15 +199,19 @@ export class StageScene {
 
   #placeCamera() {
     const e = this.tilt * this.tilt * (3 - 2 * this.tilt);
-    const az = e * VIEW.TILT_AZIMUTH, el = e * VIEW.TILT_ELEVATION;
+    const o = this.#orbitEase;
+    const az = THREE.MathUtils.lerp(e * VIEW.TILT_AZIMUTH, SELFIE.ORBIT.AZIMUTH, o);
+    const el = THREE.MathUtils.lerp(e * VIEW.TILT_ELEVATION, SELFIE.ORBIT.ELEVATION, o);
+    // pivot 位于切割平面；环绕时改为注视头部中心，否则头会横向漂移
+    this.focus.set(...SELFIE.ORBIT.FOCUS).lerp(this.pivot, 1 - o);
     this.camera.position.set(
-      this.pivot.x + Math.sin(az) * Math.cos(el) * CAMERA_DISTANCE,
-      this.pivot.y + Math.sin(el) * CAMERA_DISTANCE,
-      this.pivot.z + Math.cos(az) * Math.cos(el) * CAMERA_DISTANCE,
+      this.focus.x + Math.sin(az) * Math.cos(el) * CAMERA_DISTANCE,
+      this.focus.y + Math.sin(el) * CAMERA_DISTANCE,
+      this.focus.z + Math.cos(az) * Math.cos(el) * CAMERA_DISTANCE,
     );
-    this.camera.lookAt(this.pivot);
+    this.camera.lookAt(this.focus);
     const w = this.container.clientWidth, h = this.container.clientHeight;
-    const { units, x, y } = this.framing;
+    const { units, x, y } = this.#view;
     Object.assign(this.camera, {
       left: (-w / 2 - x) * units, right: (w / 2 - x) * units,
       top: (h / 2 + y) * units, bottom: (-h / 2 + y) * units,
@@ -188,12 +221,15 @@ export class StageScene {
   }
 
   setTilted(on) { this.tiltTarget = on ? 1 : 0; }
+  setOrbit(on) { this.orbitTarget = on ? 1 : 0; }
   /** 传入遮挡面板的客户区矩形；null 恢复默认取景 */
   setObstacle(rect) { this.obstacle = rect; }
 
   update(dt) {
     const dir = Math.sign(this.tiltTarget - this.tilt);
     this.tilt = Math.min(1, Math.max(0, this.tilt + dir * dt * 1.8));
+    const step = dt / SELFIE.ORBIT.TIME;
+    this.orbit += Math.max(-step, Math.min(step, this.orbitTarget - this.orbit));
     if (!this.framing) return;
     const goal = this.#targetFraming();
     for (const k of ['units', 'x', 'y']) {
@@ -221,6 +257,59 @@ export class StageScene {
     const r = this.canvas.getBoundingClientRect();
     return { x: r.left + ((v.x + 1) / 2) * r.width, y: r.top + ((1 - v.y) / 2) * r.height };
   }
+
+  #placeSelfieCamera({ offset: [dx, dy], roll }) {
+    // 与 captureSelfie 的裁剪共用渲染缓冲尺寸：容器已变而缓冲未同步时也不会拉伸
+    const { width: w, height: h } = this.canvas;
+    const cam = this.selfieCamera, focus = new THREE.Vector3(...SELFIE.FOCUS);
+    // FOV 按画面中央的正方形定义：任何窗口比例下，正方形内的构图都相同
+    const half = Math.tan(THREE.MathUtils.degToRad(SELFIE.FOV / 2)) * (h / Math.min(w, h));
+    cam.fov = THREE.MathUtils.radToDeg(2 * Math.atan(half));
+    cam.aspect = w / h;
+    cam.position.set(focus.x + dx, focus.y + dy, focus.z + SELFIE.DISTANCE);
+    cam.lookAt(focus);
+    cam.rotateZ(roll);
+    cam.updateProjectionMatrix();
+  }
+
+  /**
+   * 用后台相机拍下 1:1 正面照，返回 2D canvas（不镜像）。pose 取自 SELFIE.POSES；
+   * hidden 为拍照时隐藏的物体，neutralize() 临时摆正姿态并返回复原函数。
+   * WebGL 画布不保留绘制缓冲，渲染与拷贝必须在同一 tick 内完成。失败时抛错，但场景必定复原，且画布会重新画回主镜头。
+   */
+  captureSelfie(pose, { hidden = [], neutralize = () => () => {} } = {}) {
+    const visible = hidden.map((o) => o.visible);
+    const restore = neutralize();
+    hidden.forEach((o) => { o.visible = false; });
+    try {
+      this.#placeSelfieCamera(pose);
+      this.renderer.render(this.scene, this.selfieCamera);
+      return this.#copyPhoto(pose.ghost);
+    } finally {
+      hidden.forEach((o, i) => { o.visible = visible[i]; });
+      restore();
+      this.render();
+    }
+  }
+
+  #copyPhoto(ghost) {
+
+    const { width, height } = this.canvas, side = Math.min(width, height);
+    const photo = document.createElement('canvas');
+    photo.width = photo.height = SELFIE.SIZE;
+    const ctx = photo.getContext('2d');
+    if (!ctx) throw new Error('无法创建 2D 画布');
+    const draw = (shift) => ctx.drawImage(this.canvas, (width - side) / 2, (height - side) / 2, side, side, shift, shift / 2, SELFIE.SIZE, SELFIE.SIZE);
+    draw(0);
+    if (ghost) {
+      ctx.globalAlpha = 0.3;
+      draw(ghost);
+    }
+    return photo;
+  }
+
+  /** 预编译全部材质（含尚未显示的手机与星芒），避免首次出现时卡顿 */
+  warmUp() { this.renderer.compile(this.scene, this.camera); }
 
   render() { this.renderer.render(this.scene, this.camera); }
 

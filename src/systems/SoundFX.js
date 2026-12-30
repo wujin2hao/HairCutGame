@@ -116,6 +116,13 @@ export class SoundFX {
     });
   }
 
+  shutter() {
+    this.#safe(() => {
+      this.#hiss(2600, { dur: 0.03, peak: 0.5 });
+      this.#hiss(1500, { delay: 0.07, dur: 0.05, peak: 0.4 });
+    });
+  }
+
   result(stars) {
     this.#safe(() => {
       if (stars === 0) {
