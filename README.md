@@ -26,6 +26,8 @@ npm test         # 运行单元测试
 npm run build    # 构建生产包
 ```
 
+> 本地试玩请运行 `npm run dev` 后通过终端输出的本地地址（如 http://localhost:5173/）打开，不要直接双击 `index.html`。Windows PowerShell 若因执行策略阻止 `npm`，可改用 `npm.cmd`。
+>
 > 每次推送到 `main` 分支都会通过 GitHub Actions 自动测试、构建并部署到 GitHub Pages。
 
 ## 📚 相关文档
